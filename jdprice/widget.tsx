@@ -823,12 +823,10 @@ function ErrorView({ message }: { message: string }) {
         error: '',
       }
       saveCache(data)
-      Widget.present(<WidgetView data={data} />, {
-        reloadPolicy: {
-          policy: 'after',
-          date: nextReload,
-        },
-      })
+      // 拉到了只存缓存，不再 present——跟京豆一样，一次运行只 present 一次。
+      // 之前拉完又 present 一次，一次运行 present 两次，
+      // 可能是小组件一直不自动刷新的原因。
+      // 新价 9:05 取数那次再显示。
       return
     } catch (e) {
       // 拉失败了就显示旧缓存，不报错、不转圈，
@@ -842,6 +840,9 @@ function ErrorView({ message }: { message: string }) {
         saveCache(cached)
       } catch (e2) {}
     }
+    // 拉失败也只 present 一次（上面开头已经 present 过缓存了），
+    // 这里直接返回，9:05 取数那次会显示“更新失败”。
+    return
   }
   if (cached && cached.price != null) {
     cached.fromCache = true
