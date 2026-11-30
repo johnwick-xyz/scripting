@@ -69,6 +69,14 @@ if (Object.keys(config).length) {
   $persistentStore.write(JSON.stringify(config), CONFIG_KEY);
 }
 
+// 每次抓包都打一行状态，方便在 Loon 日志里直接确认凭证是否落库
+console.log(
+  '[传祺抓包] 状态 token=' + ($persistentStore.read(TOKEN_KEY) || '').length +
+  ' refresh=' + ($persistentStore.read(REFRESH_KEY) || '').length +
+  ' config设备参数=' + Object.keys(config).length +
+  ' 当前接口=' + url.split('?')[0],
+);
+
 // 老版签到请求仍然存一份：一是排查用，二是万一新版签名算法变了还能退回去。
 if (/sign|check[-_]?in/i.test(url)) {
   var req = { url: url, method: method, headers: headers, body: ($request && $request.body) || '' };
@@ -76,29 +84,79 @@ if (/sign|check[-_]?in/i.test(url)) {
 }
 
 // ---------- 2. response 阶段：抓 refreshToken ----------
-// refreshToken 在「登录 / 刷新」接口的响应体里，请求头里没有。
+// 关键：refreshToken 出现在「短信验证码登录」那一步的响应里，
+// 参考脚本里明确的接口是 /app/app-api/sms/sendSmsCodeV2。
+// 手动签到、打开 App 都不会产生它——必须退出登录、重新登录一次。
 // 只有 http-response 规则 + requires-body=true 才拿得到 $response.body。
 var body = ($response && $response.body) || '';
-if (typeof body === 'string' && body) {
-  // 只看登录和刷新相关接口，免得把别的 JSON 误当成凭证
-  var isAuthApi = /\/app\/app-api\/(login|sms|user|auth)/i.test(url);
-  if (isAuthApi) {
-    var j = null;
-    try {
-      j = JSON.parse(body);
-    } catch (e) {}
-    if (j && j.data) {
-      var at = j.data.accessToken || j.data.token || '';
-      var rt = j.data.refreshToken || j.data.refresh_token || '';
-      if (at) {
-        if (/^bearer\s+/i.test(at)) at = at.replace(/^bearer\s+/i, '');
-        save(TOKEN_KEY, at, '传祺 accessToken 已更新', '', false);
-      }
-      if (rt) {
-        var changed = save(REFRESH_KEY, rt, '传祺 refreshToken 已抓取', '可以长期自动续期了', false);
-        if (changed) console.log('refreshToken saved, length=' + String(rt).length);
-      }
+if (typeof body !== 'string') {
+  try { body = String(body); } catch (e) { body = ''; }
+}
+
+// 递归找字段：token 有时在 data 下，有时再套一层，别只认 j.data.xxx
+function findField(obj, names, depth) {
+  if (!obj || typeof obj !== 'object' || depth > 6) return '';
+  for (var i = 0; i < names.length; i++) {
+    var v = obj[names[i]];
+    if (typeof v === 'string' && v.length > 8) return v;
+  }
+  for (var k in obj) {
+    if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
+    var found = findField(obj[k], names, depth + 1);
+    if (found) return found;
+  }
+  return '';
+}
+
+// 诊断用：把最近一次登录响应存下来，脱敏后只留结构，方便排查字段改名
+function maskSecrets(s) {
+  return String(s).replace(
+    /"(accessToken|refreshToken|refresh_token|access_token|token|appToken|Authorization)"\s*:\s*"[^"]*"/gi,
+    '"$1":"***"'
+  );
+}
+var isAuthApi = /(sms|login|auth|user\/getLogin)/i.test(url);
+if (isAuthApi || /refreshToken|accessToken/i.test(body)) {
+  try {
+    $persistentStore.write(JSON.stringify({
+      time: new Date().toISOString(),
+      url: url,
+      status: ($response && $response.status) || 0,
+      bodyLen: body.length,
+      bodyHead: maskSecrets(body.slice(0, 800))
+    }), 'trumpchi_last_auth_resp');
+  } catch (e) {}
+}
+
+if (body && /app-api\//i.test(url)) {
+  var j = null;
+  try {
+    j = JSON.parse(body);
+  } catch (e) {}
+  if (j) {
+    var at = findField(j, ['accessToken', 'access_token'], 0);
+    var rt = findField(j, ['refreshToken', 'refresh_token', 'refreshTokenValue'], 0);
+    if (/^bearer\s+/i.test(at)) at = at.replace(/^bearer\s+/i, '');
+    if (at) {
+      save(TOKEN_KEY, at, '传祺 accessToken 已更新', '', false);
+      console.log('[传祺抓包] accessToken len=' + at.length);
     }
+    if (rt) {
+      var oldRt = $persistentStore.read(REFRESH_KEY);
+      if (oldRt !== rt) {
+        $persistentStore.write(rt, REFRESH_KEY);
+        $notification.post('传祺 refreshToken 已抓取', '可以长期自动续期了', '来自登录响应');
+        console.log('[传祺抓包] refreshToken saved, len=' + rt.length);
+      } else {
+        // 值没变也通知一次，让你确认这条抓包链路是通的
+        $notification.post('传祺 refreshToken 已就位', '与上次相同', '抓包链路正常');
+        console.log('[传祺抓包] refreshToken 已存在, len=' + rt.length);
+      }
+    } else if (isAuthApi) {
+      console.log('[传祺抓包] 没找到 refreshToken，响应存于 trumpchi_last_auth_resp');
+    }
+  } else if (isAuthApi) {
+    console.log('[传祺抓包] 响应不是 JSON，body 前 200 字: ' + body.slice(0, 200));
   }
 }
 
