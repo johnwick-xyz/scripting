@@ -9,7 +9,7 @@ import {
   fetch,
   modifiers,
 } from 'scripting'
-import { rpt, parseSlots, DEFAULT_SLOTS } from './utils'
+import { rpt, parseSlots, DEFAULT_SLOTS, isCookieExpired, notifyCookieExpired, clearCookieExpiredFlag } from './utils'
 
 // 京东京豆 Scripting 小组件
 // 参考脑瓜（anker1209）的京东合一 v2（JD-in-one-v2.js v2.2.9）
@@ -727,6 +727,14 @@ function ErrorView({ message }: { message: string }) {
       )
       if (cached && cached.avatarPath) data.avatarPath = cached.avatarPath
       saveCache(data)
+      // Cookie 过期检查：总数拉到了但明细报了非 0 的 code（如 code=3），
+      // 说明服务器拒了这次请求，大概率是 Cookie 过期，发一次通知提醒重抓；
+      // 没过期就把上次的通知标记清掉，下次再过期才会再发。
+      if (isCookieExpired('', data.detailError || '')) {
+        void notifyCookieExpired()
+      } else {
+        clearCookieExpiredFlag()
+      }
       Widget.present(<WidgetView data={data} />, {
         reloadPolicy: {
           policy: 'after',
@@ -735,7 +743,11 @@ function ErrorView({ message }: { message: string }) {
       })
       return
     } catch (e) {
-      // 拉失败了就显示旧缓存，不报错、不转圈
+      // 拉失败了就显示旧缓存，不报错、不转圈。
+      // 是 Cookie 过期的话发一次通知提醒重抓（只发一次，修好后才再发）。
+      if (isCookieExpired(String(e), '')) {
+        void notifyCookieExpired()
+      }
       if (cached && cached.total != null) {
         cached.fromCache = true
         Widget.present(<WidgetView data={cached} />, {

@@ -16,7 +16,7 @@ import {
   useEffect,
   useState,
 } from 'scripting'
-import { parseSlots, slotsLabel } from './utils'
+import { parseSlots, slotsLabel, isCookieExpired, notifyCookieExpired, clearCookieExpiredFlag } from './utils'
 
 const root = Path.join(FileManager.appGroupDocumentsDirectory, Script.name)
 const prefPath = Path.join(root, 'preference.json')
@@ -412,6 +412,13 @@ function App() {
       FileManager.writeAsStringSync(cachePath, JSON.stringify(data))
       Storage.set('jdbean_cache', data, { shared: true })
       if (ck) Storage.set('jd_cookie', ck, { shared: true })
+      // Cookie 过期检查：总数拉到了但明细报了非 0 的 code（如 code=3），
+      // 发一次通知提醒重抓；没过期就把上次的通知标记清掉。
+      if (isCookieExpired('', bean.detailError || '')) {
+        void notifyCookieExpired()
+      } else {
+        clearCookieExpiredFlag()
+      }
       setStatus(
         `已更新：${fmtTime(new Date())}，下次：${fmtSlot(nextSlot(new Date(), slots))}` +
           (bean.detailError ? `；明细：${bean.detailError}` : '') +
@@ -420,6 +427,10 @@ function App() {
       )
       Widget.reloadAll()
     } catch (e) {
+      // 是 Cookie 过期的话发一次通知提醒重抓（只发一次，修好后才再发）。
+      if (isCookieExpired(String(e), '')) {
+        void notifyCookieExpired()
+      }
       setStatus('拉取失败：' + String(e))
     }
   }
