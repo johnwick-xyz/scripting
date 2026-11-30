@@ -3,16 +3,18 @@
 #!author=MJ
 
 [MITM]
-hostname = gacmotor.com, *.gacmotor.com
+hostname = gacmotor.com, *.gacmotor.com, gets.gacmotor.com, spgacmotorsc.com, *.spgacmotorsc.com
 
 [Script]
 # 请求阶段：抓 accessToken / 设备参数 / 签到请求模板
-http-request ^https?://[^/]*\.gacmotor\.com/ tag=传祺凭证抓取, script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/trumpchi/TrumpchiGetAuth.js, requires-body=true
+# 放宽到两个域名的所有路径：只要有一个请求被 MITM 解密，日志里就会有 [传祺抓包]，
+# 一眼就能判断是「规则没命中」还是「MITM 根本没解密」
+http-request ^https?://([^/]*\.)?(gacmotor\.com|spgacmotorsc\.com)(:[0-9]+)?/ tag=传祺凭证抓取, script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/trumpchi/TrumpchiGetAuth.js, requires-body=true
 
 # 响应阶段：抓登录 / 刷新接口返回的 refreshToken（旧版缺了这条，所以 token 过期就没救）
 # 注意 refreshToken 出在「短信验证码登录」那一步：/app/app-api/sms/sendSmsCodeV2
-# 这里放宽到所有 app-api 响应，具体判断交给脚本，避免接口路径变一个字就漏抓
-http-response ^https?://([^/]*\.)?gacmotor\.com/.*app-api/ tag=传祺刷新凭证抓取, script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/trumpchi/TrumpchiGetAuth.js, requires-body=true
+# 放宽到所有路径，具体判断交给脚本，避免接口路径变一个字就漏抓
+http-response ^https?://([^/]*\.)?(gacmotor\.com|spgacmotorsc\.com)(:[0-9]+)?/ tag=传祺刷新凭证抓取, script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/trumpchi/TrumpchiGetAuth.js, requires-body=true
 
 # 每天 9:00–9:45 每 5 分钟触发一次，脚本随机挑一个时间签到
 cron "0,5,10,15,20,25,30,35,40,45 9 * * *" script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/trumpchi/TrumpchiSign.js, tag=传祺每日签到
