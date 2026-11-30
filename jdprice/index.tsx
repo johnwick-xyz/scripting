@@ -85,9 +85,8 @@ async function downloadImage(url: string): Promise<string> {
 
 // 更新时间点是用户在 App 里填的（默认 9:00、15:00、21:00），
 // 存在共享域 'jd_refresh_slots'，两个京东小组件共用。
-// 更新窗口 = 第一个点到最后一个点之后 1 小时（默认 9-22 点）。
-// 两步分开：整点拉价，整点 + 5 分钟小组件再去取数显示。
-// 这里的 nextSlot 是整点（拉价时间），App 里“下次”显示它。
+// 判断「该不该拉」统一成一条规则：最近过去的那个更新点还没有数据就拉。
+// 这里的 nextSlot 是整点（更新点），App 里“下次”显示它。
 function nextSlot(now: Date, slots: number[]): Date {
   for (const h of slots) {
     const d = new Date(now)
@@ -105,11 +104,6 @@ function nextSlot(now: Date, slots: number[]): Date {
 function fmtSlot(d: Date): string {
   const pad = (n: number) => (n < 10 ? '0' + n : '' + n)
   return `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`
-}
-
-function isUpdateWindow(now: Date, slots: number[]): boolean {
-  const h = now.getHours()
-  return h >= slots[0] && h < slots[slots.length - 1] + 1
 }
 
 // 当前这个更新点：最近过去的那个。
@@ -291,7 +285,7 @@ function App() {
   const [status, setStatus] = useState<string>('打开 App 后自动拉价…')
 
   // auto=true 是打开 App 时自动拉，manual（点“刷新价格”）永远拉。
-  // 自动拉只在更新窗口内、且上次拉取在当前这个更新点之前才拉。
+  // 自动拉只看「最近过去的那个更新点还没有数据」——和小组件同一条规则。
   // 不能用“6 小时内已拉过”来判断——手动点一次刷新，
   // updatedTs 就刷成现在，小组件到下一个更新点一看“才过 4 小时”
   // 就直接跳过，自动更新就永远不跑（2026-11-22 15:00 就是这么错过的）。
@@ -299,12 +293,9 @@ function App() {
     const now0 = new Date()
     const slots = parseSlots(slotsText)
     if (auto) {
-      if (!isUpdateWindow(now0, slots)) {
-        setStatus(
-          `不在更新时间（${slots[0]}-${slots[slots.length - 1] + 1}点），下次：${fmtSlot(nextSlot(now0, slots))}`,
-        )
-        return
-      }
+      // 和小组件用同一条规则：只看「最近过去的那个更新点有没有数据」。
+      // 旧版还要求「现在在 9-22 点内」，结果 iOS 把 21 点那次拖到 23 点，
+      // 用户晚上打开 App 也拉不了，只能干等到第二天。
       try {
         const cached: any = Storage.get('jd_price_cache', { shared: true })
         const ts = cached ? (typeof cached === 'string' ? JSON.parse(cached).updatedTs : cached.updatedTs) : null
@@ -373,6 +364,10 @@ function App() {
         history: kept,
         updatedAt,
         updatedTs: now,
+        // 手动拉成功就把小组件那边的失败计数清掉，
+        // 否则小组件会以为这个点已经试满 3 次，不再自动重试。
+        failCount: undefined,
+        failSlotTs: undefined,
         imageUrl: img,
         imagePath: local,
         fromCache: false,
@@ -432,13 +427,24 @@ function App() {
     if (!FileManager.existsSync(root)) {
       FileManager.createDirectorySync(root, true)
     }
-    FileManager.writeAsStringSync(prefPath, JSON.stringify({ sku, name, cookie, slots: slotsText }))
+    // 只有设置真的变了才写盘 + 通知小组件。
+    // 旧版这里是「每次 state 变化都写 + Widget.reloadAll()」，
+    // 在输入框里敲一个数字就 reload 一次——iOS 给小组件的刷新额度
+    // 一天只有几十次，敲 12 位商品编号就烧掉 12 次，到点自然就不刷了。
+    const payload = JSON.stringify({ sku, name, cookie, slots: slotsText })
     try {
+      // 共享域每次都同步一遍（本地写，不花代价），
+      // 保证小组件不管读哪一份都是最新设置。
       Storage.set('jd_sku', sku, { shared: true })
       if (cookie) Storage.set('jd_cookie', cookie, { shared: true })
       Storage.set('jd_refresh_slots', slotsText, { shared: true })
+      const prev = FileManager.existsSync(prefPath)
+        ? FileManager.readAsStringSync(prefPath) || ''
+        : ''
+      if (prev === payload) return
+      FileManager.writeAsStringSync(prefPath, payload)
+      Widget.reloadAll()
     } catch (e) {}
-    Widget.reloadAll()
   }, [sku, name, cookie, slotsText, loaded])
 
   // 设置加载完后自动拉一次价（按更新点那个规则）
