@@ -13,19 +13,26 @@ import { rpt, parseSlots, DEFAULT_SLOTS } from './utils'
 
 // 京东价格监控 Scripting 小组件
 //
-// 取价分两路：
-// 1) 小组件自己拉价——每个源都用 Promise.race + setTimeout 超时
-//    （AbortSignal.timeout 在 Scripting 里断不开 fetch），
-//    先走轻量的 p.3.cn（带 Cookie，5 秒），再走 wareBusiness
-//    （api.m.jd.com，8 秒）。之前只走 wareBusiness 一个源，
-//    它带 Cookie 时回得慢，后台里 setTimeout 又不准，
-//    超时没触发就被系统掐掉，连报错都留不下。
-//    失败了就直接显示缓存价，绝不转圈。
-// 2) App 里拉价（打开 App 时，到更新点就拉一次），
-//    拉到就写进 Storage 共享域 + 本地文件，小组件读缓存。
-// 两边共用同一份缓存（Storage 'jd_price_cache'，shared: true）。
-// App 和小组件是两次分开的执行，文件传不过去，
-// 必须走 Storage shared 域，文件只当备用。
+// ⚠️ 铁律（官方文档《开发限制与最佳实践》明确写了）：
+//    「调用 Widget.present(...) 后，当前执行上下文会被立即销毁，
+//      Widget.present 之后的代码不会执行。」
+//    所以整次运行只允许 present 一次，而且必须是最后一步——
+//    拉价、写缓存全部做完，再 present。
+//    旧版本是「先 present 缓存，再去拉价」，那段的拉价代码永远跑不到，
+//    这就是「到点拉价经常失效、不自动刷新」的根因。
+//
+// 取价顺序（都在 present 之前完成，总预算 FETCH_BUDGET_MS）：
+//   1) p.3.cn / pm.3.cn（轻量，几百毫秒）
+//   2) api.m.jd.com wareBusiness（京东 App 自己的接口）
+//   3) 商品页里的 "jdPrice"（最兜底，页大、最慢）
+// 每一步都带超时：Scripting 里 AbortSignal.timeout 断不开 fetch，
+// 只能靠 Promise.race + setTimeout。
+//
+// 调度：每次只按「下一个更新点 + 90 秒」申请一次唤醒（policy: 'after'）。
+//   到点没拉到价，就 10 分钟后再试，不会白等 6 小时。
+//
+// 缓存：App 和小组件是两次分开的执行，文件传不过去，
+//   统一走 Storage 的 shared 域（'jd_price_cache'），文件只当备用。
 
 interface PriceEntry {
   t: number
@@ -44,6 +51,10 @@ interface WidgetData {
   updatedTs?: number
   lastTryTs?: number
   lastTryAt?: string
+  // 同一个更新点连续失败几次、是哪个更新点——用来限制重试次数，
+  // 免得一小时里唤醒十几次，把 iOS 给小组件的刷新额度烧光。
+  failCount?: number
+  failSlotTs?: number
   imageUrl?: string
   imagePath?: string
   fromCache: boolean
@@ -58,16 +69,17 @@ const DEFAULT_IMAGE_URL =
 
 // 更新时间点是用户在 App 里填的（默认 9:00、15:00、21:00），
 // 存在共享域 'jd_refresh_slots'，两个京东小组件共用。
-// 更新窗口 = 第一个点到最后一个点之后 1 小时（默认 9-22 点）。
-// 两步分开：
-//   整点（9:00、15:00…）拉价——小组件在整点跑一次，
-//   去京东拉新价存进共享缓存；
-//   整点 + 5 分钟（9:05、15:05…）取数——小组件再跑一次，
-//   只读共享缓存显示，不再拉价。
-// 拉价那一下慢（手动刷也要等很久），分开后 5 分钟那次
-// 读缓存一定快，不会被后台掐掉。
-// currentSlot（判断该不该取）按整点算，不动。
-const DISPLAY_DELAY_MINUTES = 5
+//
+// 旧版本是「整点拉价 + 整点 5 分钟后取数」两段式：靠系统在 5 分钟后
+// 再跑一次来显示新价。实际上 iOS 的唤醒经常晚十几分钟，一旦晚过那 5 分钟，
+// 新价拉到了却没人显示，要等下一个更新点（6 小时后）才看到——
+// 这就是「到点拉了但不刷新」的另一半原因。现在改成一段式：
+// 拉完直接 present 新价，只唤醒一次。
+const SCHEDULE_OFFSET_SECONDS = 90 // 比整点晚 90 秒唤醒，避开整点竞争
+const RETRY_MINUTES = 10 // 到点没拉到，10 分钟后再试
+const FETCH_BUDGET_MS = 12000 // 整次取价的总预算，超了就用缓存顶上
+const MIN_RETRY_GAP_MS = 5 * 60 * 1000 // 两次尝试至少隔 5 分钟，别烧系统刷新配额
+const FAIL_MAX_PER_SLOT = 3 // 同一个更新点最多试 3 次（9:00 → 9:10 → 9:20），还不行就等下一个点
 function nextSlot(now: Date, slots: number[]): Date {
   for (const h of slots) {
     const d = new Date(now)
@@ -82,16 +94,18 @@ function nextSlot(now: Date, slots: number[]): Date {
   return d
 }
 
-// 这个整点对应的取数时间（整点 + 5 分钟）。
-function displayTime(slot: Date): Date {
-  const d = new Date(slot)
-  d.setMinutes(d.getMinutes() + DISPLAY_DELAY_MINUTES)
-  return d
-}
-
-function isUpdateWindow(now: Date, slots: number[]): boolean {
-  const h = now.getHours()
-  return h >= slots[0] && h < slots[slots.length - 1] + 1
+// 这个整点对应的下一次唤醒时间（整点 + 90 秒）。
+// 加 90 秒是为了错开整点：iOS 在整点那一刻回灌时，缓存往往还没写进去，
+// 结果同一个点连着跑两次，白白消耗刷新配额。
+function planNextReload(now: Date, slots: number[], retry: boolean): Date {
+  const slot = nextSlot(now, slots)
+  const normal = new Date(slot.getTime() + SCHEDULE_OFFSET_SECONDS * 1000)
+  // 失败重试：10 分钟后再试，但不超过下一个更新点
+  const retryAt = new Date(Date.now() + RETRY_MINUTES * 60 * 1000)
+  const target = retry && retryAt.getTime() < normal.getTime() ? retryAt : normal
+  // 保险：下次唤醒至少 2 分钟后，避免 date 落在过去被系统立刻回灌成死循环
+  const floor = new Date(Date.now() + 2 * 60 * 1000)
+  return target.getTime() > floor.getTime() ? target : floor
 }
 
 // 当前这个更新点：最近过去的那个。
@@ -161,32 +175,31 @@ function changeInfo(data: WidgetData): { text: string; short: string; up: boolea
 
 // AbortSignal.timeout 在 Scripting 里断不开 fetch（只靠它，
 // 一个源 hang 住就卡死在那，永远到不了下一个源）。
-// 这里改成 Promise.race + setTimeout，每个源最多等 ms 毫秒，
-// 超时就 reject、立刻试下一个源；外面还有 withTimeout 兜底。
-async function fetchWithTimeout(url: string, options: any, ms: number): Promise<any> {
-  return Promise.race([
-    fetch(url, options),
-    new Promise((_resolve, reject) =>
-      setTimeout(() => reject(new Error('请求超时')), ms),
-    ),
-  ])
-}
-
-// 超时兜底：AbortSignal.timeout 未必能断开 Scripting 的 fetch，
-// 光靠它，取价一 hang 预览就一直转圈。
-// 再加一层 Promise.race，超时就直接 reject，
-// 外面 catch 住就显示缓存价，绝不转圈。
-// setTimeout 在小组件里不一定准，但有它比没有强；
-// 它不存在就退回原 promise（只靠 AbortSignal）。
-function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
-  if (typeof setTimeout !== 'function') return p
+// 统一用 Promise.race + setTimeout 做超时。
+// setTimeout 在后台不完全准，但它不生效时也只是多等一会儿，
+// 真正兜底的是外面的总预算（FETCH_BUDGET_MS）。
+function withTimeout<T>(p: Promise<T>, ms: number, label = '超时'): Promise<T> {
+  if (typeof setTimeout !== 'function' || ms <= 0) return p
   return Promise.race([
     p,
     new Promise<T>((_, reject) => {
-      setTimeout(() => reject(new Error('超时')), ms)
+      setTimeout(() => reject(new Error(label)), ms)
     }),
   ])
 }
+
+// 兼容旧的调用点（getCookie 里那两个 BoxJs 请求）
+async function fetchWithTimeout(url: string, options: any, ms: number): Promise<any> {
+  return withTimeout(fetch(url, options), ms, '请求超时')
+}
+
+// 整次取价共用一个预算：每试一个源之前问一下还剩多少毫秒，
+// 剩得不够就跳过，保证在 iOS 掐掉扩展之前一定能走到 present。
+function makeBudget(totalMs: number): () => number {
+  const end = Date.now() + totalMs
+  return () => Math.max(0, end - Date.now())
+}
+
 
 async function getCookie(): Promise<string> {
   // 1) App 存进 Storage 共享域的 Cookie
@@ -285,7 +298,11 @@ function extractWarePrice(j: any): number | null {
   return null
 }
 
-async function fetchWareBusinessPrice(sku: string, cookie: string): Promise<number | null> {
+async function fetchWareBusinessPrice(
+  sku: string,
+  cookie: string,
+  ms: number,
+): Promise<number | null> {
   const apiHeaders: any = {
     Host: 'api.m.jd.com',
     'User-Agent':
@@ -297,7 +314,7 @@ async function fetchWareBusinessPrice(sku: string, cookie: string): Promise<numb
   const url =
     'https://api.m.jd.com/client.action?functionId=wareBusiness&appid=productDetail&body=' +
     encodeURIComponent(JSON.stringify({ skuId: sku }))
-  const res: any = await fetchWithTimeout(url, { method: 'GET', headers: apiHeaders }, 8000)
+  const res: any = await fetchWithTimeout(url, { method: 'GET', headers: apiHeaders }, ms)
   const j: any = await res.json()
   return extractWarePrice(j)
 }
@@ -305,20 +322,21 @@ async function fetchWareBusinessPrice(sku: string, cookie: string): Promise<numb
 // p.3.cn / pm.3.cn 轻量价接口：返回 [{"id":"J_xxx","p":"479.00",...}]，
 // 比 wareBusiness 轻得多。之前小组件里拉不到价，是因为没带 Cookie
 // （这商品不登录就遮价，p.3.cn 直接回空）；App 里带 Cookie 拉是通的。
-// 带上 Cookie 再试，5 秒超时，拿到了就直接用，不用等 wareBusiness。
-async function fetchP3Price(sku: string, cookie: string): Promise<number | null> {
+async function fetchP3Price(sku: string, cookie: string, ms: number): Promise<number | null> {
   const headers: any = {
     'User-Agent':
       'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
     Referer: `https://item.jd.com/${sku}.html`,
   }
   if (cookie) headers.Cookie = cookie
-  for (const url of [
+  const urls = [
     `https://p.3.cn/prices/mgets?skuIds=J_${sku}&type=1`,
     `https://pm.3.cn/prices/mgets?skuIds=J_${sku}&type=1`,
-  ]) {
+  ]
+  const per = Math.max(1500, Math.floor(ms / urls.length))
+  for (const url of urls) {
     try {
-      const res: any = await fetchWithTimeout(url, { method: 'GET', headers }, 5000)
+      const res: any = await fetchWithTimeout(url, { method: 'GET', headers }, per)
       const list = await res.json()
       if (Array.isArray(list)) {
         for (const item of list) {
@@ -333,31 +351,74 @@ async function fetchP3Price(sku: string, cookie: string): Promise<number | null>
   return null
 }
 
-// 小组件取价：先走轻量的 p.3.cn（带 Cookie，5 秒），
-// 再走 wareBusiness（api.m.jd.com，8 秒）。
-// 之前只走 wareBusiness 一个源：它带 Cookie 时回得慢，
-// 手动刷都要等很久，后台里 setTimeout 又不准，
-// 超时没触发就被系统掐掉，连报错都留不下，底行一直停在旧时间。
-// p.3.cn 轻、回得快，先试它；拿不到再走 wareBusiness。
-// dbg 记下结果，万一都没价，报错里能看到。
-async function fetchPrice(sku: string, cookie: string): Promise<number> {
+// 最后兜底：带 Cookie 拉商品页，页里 "jdPrice":"459.00" 就是真价；
+// 没登录时这里是 "4??"，带问号的不要（strictNum 会拒掉）。
+async function fetchPagePrice(sku: string, cookie: string, ms: number): Promise<number | null> {
+  const headers: any = {
+    'User-Agent':
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
+    Referer: `https://item.jd.com/${sku}.html`,
+  }
+  if (cookie) headers.Cookie = cookie
+  const res: any = await fetchWithTimeout(
+    `https://item.m.jd.com/product/${sku}.html`,
+    { method: 'GET', headers },
+    ms,
+  )
+  const text: string = await res.text()
+  const m = typeof text === 'string' ? text.match(/"jdPrice":"([0-9]+(?:\.[0-9]+)?)"/) : null
+  return m ? strictNum(m[1]) : null
+}
+
+// 小组件取价：p.3.cn → wareBusiness → 商品页，三个源共用一份总预算。
+// 每步之前先看还剩多少毫秒，不够就跳过——宁可少试一个源，
+// 也要保证 present 一定能跑到（跑到才有画面，才有下次唤醒）。
+// dbg 记下结果，万一都没价，报错里能看到是哪一步出的问题。
+async function fetchPrice(sku: string, cookie: string, remaining: () => number): Promise<number> {
   const dbg: string[] = []
-  try {
-    const p = await fetchP3Price(sku, cookie)
-    if (p != null) return p
-    dbg.push('p3 无价')
-  } catch (e) {
-    dbg.push('p3 ' + String((e as any)?.message || e).slice(0, 20))
+
+  const left1 = Math.min(4000, remaining())
+  if (left1 > 800) {
+    try {
+      const p = await fetchP3Price(sku, cookie, left1)
+      if (p != null) return p
+      dbg.push('p3 无价')
+    } catch (e) {
+      dbg.push('p3 ' + String((e as any)?.message || e).slice(0, 20))
+    }
+  } else {
+    dbg.push('p3 跳过')
   }
-  try {
-    const p = await fetchWareBusinessPrice(sku, cookie)
-    if (p != null) return p
-    dbg.push('wareBusiness 无价')
-  } catch (e) {
-    dbg.push('wareBusiness ' + String((e as any)?.message || e).slice(0, 20))
+
+  const left2 = Math.min(5000, remaining())
+  if (left2 > 800) {
+    try {
+      const p = await fetchWareBusinessPrice(sku, cookie, left2)
+      if (p != null) return p
+      dbg.push('wareBusiness 无价')
+    } catch (e) {
+      dbg.push('wareBusiness ' + String((e as any)?.message || e).slice(0, 20))
+    }
+  } else {
+    dbg.push('wareBusiness 跳过')
   }
+
+  const left3 = remaining()
+  if (left3 > 800) {
+    try {
+      const p = await fetchPagePrice(sku, cookie, left3)
+      if (p != null) return p
+      dbg.push('商品页无价')
+    } catch (e) {
+      dbg.push('商品页 ' + String((e as any)?.message || e).slice(0, 20))
+    }
+  } else {
+    dbg.push('商品页 跳过')
+  }
+
   throw new Error('取价接口没返回价格（' + dbg.join('；') + '）')
 }
+
 
 // ---- 读 / 写缓存 ----
 
@@ -389,6 +450,43 @@ function saveCache(data: WidgetData) {
       JSON.stringify(data.history || []),
     )
   } catch (e) {}
+}
+
+// 用拿到的新价拼出要显示 / 缓存的数据。
+// prevPrice 取「上一条历史记录」的价，也就是上一个更新点的价。
+function buildData(prev: WidgetData | null, sku: string, p: number): WidgetData {
+  const nowMs = Date.now()
+  const d = new Date(nowMs)
+  const pad = (n: number) => (n < 10 ? '0' + n : '' + n)
+  const history: PriceEntry[] = prev && Array.isArray(prev.history) ? prev.history.slice() : []
+  const prevPrice = history.length > 0 ? history[history.length - 1].p : null
+  const last = history.length > 0 ? history[history.length - 1] : null
+  // 价格变了记一条；没变但隔了 15 分钟以上也记一条，
+  // 这样走势图是按时间轴的，不是只在变价时才有一个点。
+  if (!last || last.p !== p || nowMs - last.t > 15 * 60 * 1000) {
+    history.push({ t: nowMs, p })
+  }
+  const kept = history.slice(-30)
+  const prices = kept.map((x) => x.p)
+  const base: Partial<WidgetData> = prev || {}
+  return {
+    ...(base as WidgetData),
+    name: (prev && prev.name) || '京东商品',
+    sku,
+    price: p,
+    prevPrice,
+    low: prices.length ? Math.min(...prices) : p,
+    high: prices.length ? Math.max(...prices) : p,
+    history: kept,
+    updatedAt: `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`,
+    updatedTs: nowMs,
+    lastTryTs: undefined,
+    lastTryAt: undefined,
+    failCount: undefined,
+    failSlotTs: undefined,
+    fromCache: false,
+    error: '',
+  }
 }
 
 // ---- 视图 ----
@@ -737,181 +835,109 @@ function ErrorView({ message }: { message: string }) {
   )
 }
 
-// 主流程分两步：
-//   整点（9:00、15:00…）拉价：到更新点、缓存还是旧的，
-//   就去京东拉一次新价存进共享缓存，下次跑在整点 + 5 分钟；
-//   整点 + 5 分钟取数：只读共享缓存显示，不再拉价，
-//   下次跑在下一个整点。
-// 拉价那一下慢，分开后取数那次读缓存一定快，
-// 不会被后台掐掉。注意：这里不能用“距上次超过 6 小时”来判断——
-// 手动在 App 里点一次刷新，就会把 updatedTs 刷成现在，
-// 那 15:00 那个点一看“才过了 4 小时”就直接跳过，
-// 于是自动更新永远不跑（2026-11-22 15:00 就是这么错过的）。
-// 改成按更新点判断：只要上次更新在当前这个更新点之前，就拉。
+// 主流程（一次运行只 present 一次，且必须放在最后）：
+//   1. 读缓存，算出「该不该拉价」
+//   2. 该拉就拉（总预算 FETCH_BUDGET_MS 内），拉到就写缓存
+//   3. 用「目前能拿到的最新数据」present 一次，并把下次唤醒时间报给系统
+//
+// 该不该拉（只判断一件事：**这一档有没有数据**）：
+//   · 没有缓存 / 没有价格          → 拉
+//   · 缓存比「最近过去的那个更新点」还旧 → 拉
+//   · 但两次尝试至少隔 MIN_RETRY_GAP_MS → 不然失败会连着重试，烧光刷新配额
+//
+// 为什么不用「在 9-22 点窗口内」当条件：iOS 经常把 21:00 那次拖到 23 点多，
+// 窗口一卡就把这一档彻底错过了。按「这一档没数据就补」来判断，
+// 拖到几点都会补上，而且中间时段（12:30 之类）不会多拉——
+// 因为那时候最近更新点是 9:00，缓存里已经是 9 点之后的价了。
+// 也不能用「距上次超过 6 小时」判断：手动在 App 里刷新一次就会把
+// updatedTs 刷成现在，15:00 那个点一看「才过 4 小时」就跳过，
+// 自动更新永远不跑（2026-11-22 15:00 就是这么错过的）。
 ;(async () => {
   const now = new Date()
   const slots = getSlots()
   const cached = readCached()
-  const slot = currentSlot(now, slots)
-  const slotMs = slot.getTime()
-  const dispMs = slotMs + DISPLAY_DELAY_MINUTES * 60 * 1000
-  const cacheFresh =
-    cached &&
-    cached.price != null &&
-    cached.updatedTs != null &&
-    cached.updatedTs >= slotMs
-  const needFetch =
-    !cached ||
-    cached.price == null ||
-    (isUpdateWindow(now, slots) && !cacheFresh)
-  // 拉价：缓存是旧的就拉，不限于整点 + 5 分钟之前——
-  // iOS 常晚 10 分钟才跑小组件，卡死在 5 分钟内，
-  // 晚到的那次就永远拉不到。只要缓存是旧的就拉；
-  // 9:05 之前拉完，下次跑在 9:05（取数）；
-  // 9:05 之后才拉到，下次直接跑下一个整点。
-  const isFetchPhase = needFetch
-  const nextReload =
-    needFetch && now.getTime() < dispMs ? new Date(dispMs) : nextSlot(now, slots)
-  // 先立刻显示缓存，保证小组件绝不空白。
-  // 到点自动跑时如果拉价 hang 住（后台 setTimeout 不准、
-  // AbortSignal 断不开 fetch），后面的 present 跑不到，
-  // 小组件就直接不显示。先 present 一次缓存顶上，
-  // 拉到了再 present 一次新价，拉不到也已经有内容了。
-  if (cached && cached.price != null) {
-    cached.fromCache = true
-    Widget.present(<WidgetView data={cached} />, {
-      reloadPolicy: {
-        policy: 'after',
-        date: nextReload,
-      },
-    })
-    // 缓存还新鲜就不用再拉了，直接返回
-    if (!isFetchPhase) return
-  }
-  if (isFetchPhase && cached) {
-    // 有缓存时先拉，拉不到就用缓存顶上
+  const hasCache = !!(cached && cached.price != null)
+  const updatedTs = (cached && cached.updatedTs) || 0
+  const lastTryTs = (cached && cached.lastTryTs) || 0
+  const sinceTry = lastTryTs > 0 ? Date.now() - lastTryTs : Number.MAX_SAFE_INTEGER
+
+  const slotMs = currentSlot(now, slots).getTime()
+  const behindSlot = updatedTs < slotMs
+  const needFetch = !hasCache || (behindSlot && sinceTry > MIN_RETRY_GAP_MS)
+
+  let shown: WidgetData | null = cached
+  let retry = false
+
+  if (needFetch) {
     try {
-      const p = await withTimeout(
-        (async () => {
-          const cookie = await getCookie()
-          return fetchPrice(cached.sku, cookie)
-        })(),
-        20000,
-      )
-      const d = new Date()
-      const pad = (n: number) => (n < 10 ? '0' + n : '' + n)
-      const history: PriceEntry[] = Array.isArray(cached.history) ? cached.history.slice() : []
-      const prevPrice = history.length > 0 ? history[history.length - 1].p : null
-      const last = history.length > 0 ? history[history.length - 1] : null
-      if (!last || last.p !== p || now.getTime() - last.t > 15 * 60 * 1000) {
-        history.push({ t: now.getTime(), p })
-      }
-      const kept = history.slice(-30)
-      const prices = kept.map((x) => x.p)
-      const data: WidgetData = {
-        ...cached,
-        price: p,
-        prevPrice,
-        low: prices.length ? Math.min(...prices) : null,
-        high: prices.length ? Math.max(...prices) : null,
-        history: kept,
-        updatedAt: `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`,
-        updatedTs: now.getTime(),
-        lastTryTs: undefined,
-        lastTryAt: undefined,
-        fromCache: false,
-        error: '',
-      }
-      saveCache(data)
-      // 拉到了只存缓存，不再 present——跟京豆一样，一次运行只 present 一次。
-      // 之前拉完又 present 一次，一次运行 present 两次，
-      // 可能是小组件一直不自动刷新的原因。
-      // 新价 9:05 取数那次再显示。
-      return
-    } catch (e) {
-      // 拉失败了就显示旧缓存，不报错、不转圈，
-      // 但把“这次尝试过、没拉到”记下来，底行会显示
-      // “15:00 更新失败”，下次就知道小组件到底跑没跑。
+      const sku = (cached && cached.sku) || (await getSku())
+      // 取 Cookie 只给 4 秒：Storage / preference 都是本地读，
+      // 真正费时的只有 BoxJs 那两个网络请求，超时就当没有 Cookie 继续。
+      let cookie = ''
       try {
+        cookie = await withTimeout(getCookie(), 4000, '取 Cookie 超时')
+      } catch (e) {
+        cookie = ''
+      }
+      const remaining = makeBudget(FETCH_BUDGET_MS)
+      const p = await fetchPrice(sku, cookie, remaining)
+      const data = buildData(cached, sku, p)
+      saveCache(data)
+      shown = data
+    } catch (e) {
+      // 拉失败：不报错、不转圈、显示旧缓存，但要记下「这次试过了」——
+      // 底行会显示「HH:MM 更新失败」，而且 10 分钟后再试一次，
+      // 不用像以前那样白等 6 小时。
+      retry = true
+      if (cached) {
         const d = new Date()
         const pad = (n: number) => (n < 10 ? '0' + n : '' + n)
-        cached.lastTryTs = now.getTime()
+        cached.lastTryTs = Date.now()
         cached.lastTryAt = `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`
-        saveCache(cached)
-      } catch (e2) {}
+        cached.fromCache = true
+        // 同一个更新点最多试 FAIL_MAX_PER_SLOT 次，超了就安分等下一个点，
+        // 不要把系统给的刷新额度全用在连打上。
+        cached.failCount = cached.failSlotTs === slotMs ? (cached.failCount || 0) + 1 : 1
+        cached.failSlotTs = slotMs
+        if (cached.failCount >= FAIL_MAX_PER_SLOT) retry = false
+        try {
+          saveCache(cached)
+        } catch (e2) {}
+        shown = cached
+      }
     }
-    // 拉失败也只 present 一次（上面开头已经 present 过缓存了），
-    // 这里直接返回，9:05 取数那次会显示“更新失败”。
+  }
+
+  const nextReload = planNextReload(now, slots, retry || !shown || shown.price == null)
+
+  // ⚠️ 整次运行唯一一次 present，必须在所有耗时操作之后。
+  //    present 一返回上下文就被销毁，后面再写代码也不会执行。
+  //    第二个参数直接传 WidgetReloadPolicy（按官方文档的写法），
+  //    不套一层 { reloadPolicy: ... }，避免运行时认不出来退回默认策略。
+  if (shown && shown.price != null) {
+    Widget.present(<WidgetView data={shown} />, { policy: 'after', date: nextReload })
     return
   }
-  if (cached && cached.price != null) {
-    cached.fromCache = true
-    Widget.present(<WidgetView data={cached} />, {
-      reloadPolicy: {
-        policy: 'after',
-        date: nextReload,
-      },
-    })
-    return
-  }
-  // 完全没有缓存（第一次用）：直接拉一次，拉不到就提示打开 App
-  try {
-    const sku = await getSku()
-    const p = await withTimeout(
-      (async () => {
-        const cookie = await getCookie()
-        return fetchPrice(sku, cookie)
-      })(),
-      20000,
-    )
-    const d = new Date()
-    const pad = (n: number) => (n < 10 ? '0' + n : '' + n)
-    const data: WidgetData = {
-      name: '西昊豆包椅L1',
-      sku,
-      price: p,
-      prevPrice: null,
-      low: p,
-      high: p,
-      history: [{ t: now.getTime(), p }],
-      updatedAt: `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`,
-      updatedTs: now.getTime(),
-      fromCache: false,
-      error: '',
-    }
-    saveCache(data)
-    Widget.present(<WidgetView data={data} />, {
-      reloadPolicy: {
-        policy: 'after',
-        date: nextReload,
-      },
-    })
-    return
-  } catch (e) {}
   Widget.present(
-    <ErrorView message="还没价格。打开一次 App，它会自动拉新价并刷新小组件。" />,
+    <ErrorView message="还没拉到价格。打开一次 App，它会先拉一次并刷新小组件。" />,
+    { policy: 'after', date: nextReload },
   )
 })().catch(() => {
   // 兜底：入口任何地方抛错都不能让小组件空白。
-  // 到点自动跑的那次最容易在外面抛错（前面只包了拉价那一段），
-  // 一旦 Widget.present 没跑到，小组件就直接不显示。
-  // 这里尽量显示缓存，实在没有就显示提示。
+  // 旧版本这里没带 reloadPolicy，一旦走到这条分支，
+  // 系统就再也不安排下次唤醒了——小组件从此「死」在这。
   try {
     const cached = readCached()
+    const next = planNextReload(new Date(), getSlots(), true)
     if (cached && cached.price != null) {
-      cached.fromCache = true
-      Widget.present(<WidgetView data={cached} />, {
-        reloadPolicy: {
-          policy: 'after',
-          date: nextSlot(new Date(), getSlots()),
-        },
-      })
+      Widget.present(<WidgetView data={cached} />, { policy: 'after', date: next })
       return
     }
   } catch (e2) {}
   try {
-    Widget.present(
-      <ErrorView message="还没价格。打开一次 App，它会自动拉新价并刷新小组件。" />,
-    )
+    Widget.present(<ErrorView message="还没拉到价格。打开一次 App 试试。" />, {
+      policy: 'after',
+      date: new Date(Date.now() + RETRY_MINUTES * 60 * 1000),
+    })
   } catch (e3) {}
 })
