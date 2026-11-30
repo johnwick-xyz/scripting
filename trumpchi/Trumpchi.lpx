@@ -1,10 +1,16 @@
 #!name=传祺签到
-#!desc=抓取广汽传祺 App 的登录凭证与签到请求，每天 9:00–9:45 随机签到
+#!desc=抓取广汽传祺 App 的刷新凭证，每天 9:00–9:45 自动签到（token 自动续期）
 #!author=MJ
 
 [MITM]
 hostname = gacmotor.com, *.gacmotor.com
 
 [Script]
+# 请求阶段：抓 accessToken / 设备参数 / 签到请求模板
 http-request ^https?://[^/]*\.gacmotor\.com/ tag=传祺凭证抓取, script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/trumpchi/TrumpchiGetAuth.js, requires-body=true
+
+# 响应阶段：抓登录 / 刷新接口返回的 refreshToken（旧版缺了这条，所以 token 过期就没救）
+http-response ^https?://[^/]*\.gacmotor\.com/app/app-api/(login|sms|user|auth)/ tag=传祺刷新凭证抓取, script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/trumpchi/TrumpchiGetAuth.js, requires-body=true
+
+# 每天 9:00–9:45 每 5 分钟触发一次，脚本随机挑一个时间签到
 cron "0,5,10,15,20,25,30,35,40,45 9 * * *" script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/trumpchi/TrumpchiSign.js, tag=传祺每日签到
