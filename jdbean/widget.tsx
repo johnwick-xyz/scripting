@@ -6,10 +6,9 @@ import {
   Text,
   VStack,
   Widget,
-  fetch,
   modifiers,
 } from 'scripting'
-import { rpt, parseSlots, DEFAULT_SLOTS, isCookieExpired, notifyCookieExpired, clearCookieExpiredFlag } from './utils'
+import { rpt, parseSlots, DEFAULT_SLOTS, isCookieExpired, notifyCookieExpired, clearCookieExpiredFlag, fetchBean, getBoxJsCookie, withTimeout } from './utils'
 
 // 京东京豆 Scripting 小组件
 // 参考脑瓜（anker1209）的京东合一 v2（JD-in-one-v2.js v2.2.9）
@@ -63,11 +62,18 @@ interface BeanData {
   detailError?: string
   // 明细返回非 JSON 时，服务器到底回了什么（状态码 + 正文前 80 字）。
   detailDebug?: string
+  // 上次尝试拉取的时间（失败也记），用来避免失败后无限重试、烧光刷新额度。
+  lastTryTs?: number
+  lastTryAt?: string
+  // 同一个更新点失败了几次，够 FAIL_MAX_PER_SLOT 就等下一个更新点。
+  failCount?: number
+  failSlotTs?: string
 }
 
 // 更新时间点是用户在 App 里填的（默认 9:00、15:00、21:00），
 // 存在共享域 'jd_refresh_slots'，两个京东小组件共用。
-// 更新窗口 = 第一个点到最后一个点之后 1 小时（默认 9-22 点）。
+// 注意：这里没有「更新窗口」的概念——只要最近过去的那个更新点
+// 还没有数据就拉，具体原因见文件末尾主流程的注释。
 function nextSlot(now: Date, slots: number[]): Date {
   for (const h of slots) {
     const d = new Date(now)
@@ -78,11 +84,6 @@ function nextSlot(now: Date, slots: number[]): Date {
   d.setDate(d.getDate() + 1)
   d.setHours(slots[0], 0, 0, 0)
   return d
-}
-
-function isUpdateWindow(now: Date, slots: number[]): boolean {
-  const h = now.getHours()
-  return h >= slots[0] && h < slots[slots.length - 1] + 1
 }
 
 // 当前这个更新点：最近过去的那个。
@@ -147,33 +148,18 @@ function dayOf(data: BeanData, dateStr: string): DayBean | null {
   return null
 }
 
-// ---- 取数（小组件里，用原生超时，绝不靠 setTimeout） ----
-
-async function fetchWithTimeout(url: string, options: any, ms: number): Promise<any> {
-  return fetch(url, { ...options, signal: AbortSignal.timeout(ms) })
-}
-
-// 超时兜底：AbortSignal.timeout 未必能断开 Scripting 的 fetch，
-// 光靠它，取数一 hang 预览就一直转圈（价格小组件 2026-11-26 就是这么转圈的）。
-// 再加一层 Promise.race，超时就直接 reject，
-// 外面 catch 住就显示缓存价，绝不转圈。
-// setTimeout 在小组件里不一定准，但有它比没有强；
-// 它不存在就退回原 promise（只靠 AbortSignal）。
-function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
-  if (typeof setTimeout !== 'function') return p
-  return Promise.race([
-    p,
-    new Promise<T>((_, reject) => {
-      setTimeout(() => reject(new Error('超时')), ms)
-    }),
-  ])
-}
+// ---- 取数 ----
+// 真正的取数逻辑在 utils.tsx 的 fetchBean()，App 和小组件共用同一份，
+// 不再两边各抄一遍（以前改一边忘一边，两边数据显示会不一样）。
+// 这里只管 Cookie 和把结果包成小组件要的结构。
 
 async function getCookie(): Promise<string> {
+  // 1) 共享域（价格那个 App 写进去的，本地读，最快）
   try {
     const v: any = Storage.get('jd_cookie', { shared: true })
     if (typeof v === 'string' && v.trim()) return v.trim()
   } catch (e) {}
+  // 2) 本项目的 preference.json
   try {
     const root = Path.join(FileManager.appGroupDocumentsDirectory, Script.name)
     const prefPath = Path.join(root, 'preference.json')
@@ -182,225 +168,10 @@ async function getCookie(): Promise<string> {
       if (pref.cookie) return String(pref.cookie)
     }
   } catch (e) {}
-  for (const url of [
-    'http://boxjs.com/query/data/jd_cookie',
-    'http://boxjs.com/query/data/@JD.cookie',
-  ]) {
-    try {
-      // 先读文本再解析：BoxJs 里没有这个 key、或 BoxJs 没起来时，
-      // 返回的可能不是 JSON（比如 "file not found" 之类的纯文本），
-      // 直接 res.json() 会抛 SyntaxError: Unexpected identifier "file"，
-      // 整个刷新就崩了。不是 JSON 就当这个 key 没有，继续找下一个。
-      const res = await fetchWithTimeout(url, { method: 'GET' }, 3000)
-      const text = await res.text()
-      if (!text || !text.trim()) continue
-      let j: any
-      try {
-        j = JSON.parse(text)
-      } catch (e) {
-        continue
-      }
-      const v = j && (j.val || j.data || j.value)
-      if (typeof v === 'string' && v.trim()) return v.trim()
-      if (typeof j === 'string' && j.trim()) return j.trim()
-    } catch (e) {}
-  }
-  return ''
-}
-
-async function fetchBean(cookie: string): Promise<BeanData> {
-  const headers: any = {
-    'User-Agent':
-      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
-    Cookie: cookie,
-  }
-  // 1) 京豆总数 + 昵称 + 头像
-  const infoRes = await fetchWithTimeout(
-    'https://me-api.jd.com/user_new/info/GetJDUserInfoUnion?isLogin=1',
-    { method: 'GET', headers },
-    8000,
-  )
-  const infoText = await infoRes.text()
-  let info: any
-  try {
-    info = JSON.parse(infoText)
-  } catch (e) {
-    throw new Error(
-      '用户信息接口返回的不是 JSON：' + (infoText || '').slice(0, 80),
-    )
-  }
-  if (!info || info.retcode !== '0' || !info.data || !info.data.assetInfo) {
-    throw new Error(
-      '京豆总数拉取失败' +
-        (info && info.msg ? '：' + info.msg : '') +
-        '，Cookie 可能过期了。注意：京豆接口必须登录才能拉，和价格那个不一样，价格不用 Cookie 也能拉。',
-    )
-  }
-  const total = Number(info.data.assetInfo.beanNum) || 0
-  const nickname =
-    (info.data.userInfo && info.data.userInfo.baseInfo && info.data.userInfo.baseInfo.nickname) ||
-    ''
-  let avatarUrl =
-    (info.data.userInfo && info.data.userInfo.baseInfo && info.data.userInfo.baseInfo.headImageUrl) ||
-    ''
-  if (avatarUrl) avatarUrl = avatarUrl.replace(/big/, 'mid')
-
-  // 2) 收支明细，按天汇总最近 7 天
-  const days: DayBean[] = []
-  for (let i = 6; i >= 0; i--) {
-    const d = new Date()
-    d.setDate(d.getDate() - i)
-    days.push({ date: fmtDate(d), income: 0, expense: 0 })
-  }
-  const startDate = days[0].date
-  // 明细先走京东 App 自己的接口：
-  //   POST https://api.m.jd.com/client.action?functionId=getJingBeanBalanceDetail
-  //   body: body=<URL编码的 {"pageSize":"20","page":"N"}>&appid=ld
-  //   回来是 detailList[]，每条有 date 和 amount。
-  // 原来那个 bean.m.jd.com 的 H5 接口现在直接回 403
-  // “file-no.2 conf not found”——不是 Cookie 的问题，是京东那边
-  // 这个接口的配置找不到了（或不给走了），所以先走 App 接口，
-  // App 接口不行再试 H5 接口；第一次哪边通了，后面就固定走哪边。
-  const detailHeaders: any = {
-    'X-Requested-With': 'XMLHttpRequest',
-    Connection: 'keep-alive',
-    'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-    Origin: 'https://bean.m.jd.com',
-    'User-Agent':
-      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_6) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/14.0.1 Safari/605.1.15',
-    Cookie: cookie,
-    Host: 'bean.m.jd.com',
-    Referer: 'https://bean.m.jd.com/beanDetail/index.action?resourceValue=bean',
-    'Accept-Language': 'zh-cn',
-    Accept: 'application/json, text/javascript, */*; q=0.01',
-  }
-  const apiHeaders: any = {
-    Host: 'api.m.jd.com',
-    'Content-Type': 'application/x-www-form-urlencoded',
-    'User-Agent':
-      'jdapp;iPhone;9.4.4;14.3;network/4g;Mozilla/5.0 (iPhone; CPU iPhone OS 14_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148;supportJDSHWK/1',
-    Cookie: cookie,
-  }
-  // 明细接口返回的 date 可能是 "2026-11-22 10:00:00"，也可能是
-  // ISO 串，都先归一成 YYYY-MM-DD 再比对。
-  function toDayStr(v: any): string {
-    const s = String(v || '')
-    if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10)
-    const d = new Date(s)
-    return isNaN(d.getTime()) ? '' : fmtDate(d)
-  }
-  // 拉一页明细。source '' = 先试 App 接口，不行再试 H5 接口；
-  // 'api' / 'bean' = 只走一边。返回 { list, source, error, debug }，
-  // source 是这页实际走通的那边。
-  async function fetchDetailPage(
-    page: number,
-    source: string,
-  ): Promise<{ list: any[] | null; source: string; error: string; debug: string }> {
-    if (source !== 'bean') {
-      try {
-        const res = await fetchWithTimeout(
-          'https://api.m.jd.com/client.action?functionId=getJingBeanBalanceDetail',
-          {
-            method: 'POST',
-            headers: apiHeaders,
-            body: `body=${encodeURIComponent(JSON.stringify({ pageSize: '20', page: String(page) }))}&appid=ld`,
-          },
-          8000,
-        )
-        const text = await res.text()
-        let j: any = null
-        try {
-          j = text && text.trim() ? JSON.parse(text) : null
-        } catch (e) {
-          return { list: null, source: '', error: '非JSON', debug: `App接口 HTTP${res.status}` }
-        }
-        if (j && Array.isArray(j.detailList)) return { list: j.detailList, source: 'api', error: '', debug: '' }
-        return {
-          list: null,
-          source: '',
-          error: j && j.code != null ? `code=${j.code}` : '无明细',
-          debug: `App接口 HTTP${res.status}`,
-        }
-      } catch (e) {
-        // App 接口请求本身挂了（超时/断网），往下试 H5 接口
-      }
-      if (source === 'api') return { list: null, source: '', error: '请求失败', debug: '' }
-    }
-    try {
-      const res = await fetchWithTimeout(
-        'https://bean.m.jd.com/beanDetail/detail.json',
-        { method: 'POST', headers: detailHeaders, body: `page=${page}` },
-        8000,
-      )
-      const status = res.status
-      const text = await res.text()
-      let j: any = null
-      try {
-        j = text && text.trim() ? JSON.parse(text) : null
-      } catch (e) {
-        const snippet = (text || '')
-          .replace(/<[^>]*>/g, ' ')
-          .replace(/\s+/g, ' ')
-          .trim()
-          .slice(0, 80)
-        return { list: null, source: '', error: '非JSON', debug: `H5接口 HTTP${status} ${snippet || '（空内容）'}` }
-      }
-      if (j && j.code === '0' && Array.isArray(j.jingDetailList))
-        return { list: j.jingDetailList, source: 'bean', error: '', debug: '' }
-      return {
-        list: null,
-        source: '',
-        error: j && j.code != null ? `code=${j.code}` : '无返回',
-        debug: `H5接口 HTTP${status}`,
-      }
-    } catch (e) {
-      return { list: null, source: '', error: '请求失败', debug: '' }
-    }
-  }
-  let page = 1
-  let stop = false
-  let detailError = ''
-  let detailDebug = ''
-  let detailSource = ''
-  while (!stop && page <= 8) {
-    const r = await fetchDetailPage(page, detailSource)
-    if (!r.list) {
-      if (!detailError) detailError = r.error
-      if (!detailDebug) detailDebug = r.debug
-      break
-    }
-    if (!detailSource) detailSource = r.source
-    if (r.list.length === 0) {
-      if (page === 1 && !detailError) detailError = '第1页0条'
-      break
-    }
-    for (const item of r.list) {
-      const dateStr = toDayStr(item.date)
-      if (!dateStr || dateStr < startDate) {
-        stop = true
-        break
-      }
-      const day = dayOf({ days } as BeanData, dateStr)
-      if (!day) continue
-      const amount = Number(item.amount) || 0
-      if (amount > 0) day.income += amount
-      else day.expense += amount
-    }
-    page++
-  }
-  const now = new Date()
-  return {
-    total,
-    nickname,
-    avatarUrl,
-    days,
-    updatedAt: fmtTime(now),
-    updatedTs: now.getTime(),
-    fromCache: false,
-    error: '',
-    detailError,
-    detailDebug,
-  }
+  // 3) BoxJs（两个地址并行问，1.5 秒拿不到就当没有）
+  //    以前是串行等两个 3 秒，光这一步最多吃掉 6 秒，
+  //    小组件总共才那么点预算，明细经常因此被砍成 0。
+  return await getBoxJsCookie(1500)
 }
 
 // ---- 读 / 写缓存 ----
@@ -699,33 +470,93 @@ function ErrorView({ message }: { message: string }) {
   )
 }
 
-// 主流程：先读缓存；到更新点（在更新窗口内、且上次更新在当前这个更新点之前）
-// 就自己拉一次新数据，拉到了更新缓存，拉不到就显示旧缓存，
-// 绝不等、绝不转圈。最后告诉系统下一个更新点再跑一次。
+// ---- 刷新调度 ----
+
+// 唤醒点比整点晚 60 秒，避开整点竞争。
+const SCHEDULE_OFFSET_SECONDS = 60
+// 拉失败 10 分钟后再试一次，别等到下一个更新点（6 小时后）。
+const RETRY_MINUTES = 10
+// 两次尝试至少隔 5 分钟，同一更新点最多试 3 次，别烧光系统的刷新额度。
+const MIN_RETRY_GAP_MS = 5 * 60 * 1000
+const FAIL_MAX_PER_SLOT = 3
+// 整次取数的总预算（Cookie + 总数 + 明细翻页）。
+const FETCH_BUDGET_MS = 25000
+
+function planNextReload(now: Date, slots: number[], retry: boolean): Date {
+  const nowMs = now.getTime()
+  const slot = nextSlot(now, slots)
+  const normal = new Date(slot.getTime() + SCHEDULE_OFFSET_SECONDS * 1000)
+  const retryAt = new Date(nowMs + RETRY_MINUTES * 60 * 1000)
+  const target = retry && retryAt.getTime() < normal.getTime() ? retryAt : normal
+  // 下限 2 分钟：date 落到过去会让系统立刻再唤醒，变成死循环。
+  const floor = new Date(nowMs + 2 * 60 * 1000)
+  return target.getTime() > floor.getTime() ? target : floor
+}
+
+// 该不该拉：最近过去的那个更新点还没有数据，且没有刚试过 / 试太多次。
+// 抽成函数是为了单独测它——这地方错一次就是「到点不刷新」。
+function shouldFetch(
+  cached: BeanData | null,
+  slotTs: number,
+  sinceTry: number,
+  failInSlot: number,
+): boolean {
+  if (!cached || cached.total == null) return true
+  const updatedTs = cached.updatedTs || 0
+  if (updatedTs >= slotTs) return false
+  return sinceTry > MIN_RETRY_GAP_MS && failInSlot < FAIL_MAX_PER_SLOT
+}
+
+// 主流程：读缓存 → 该拉就拉（总预算内）→ 一律 present 一次并报下次唤醒时间。
+//
+// 该不该拉：最近过去的那个更新点还没有数据就拉。
+// 这里**不再**用「9-22 点更新窗口」判断——iOS 把 21:00 那次唤醒
+// 拖到 23:40 太常见了，一过窗口就整天不补，第二天 9 点前一直显示昨天数据。
+// 也不能用「距上次超过 N 小时」判断：手动在 App 里点一次刷新就把
+// updatedTs 刷成现在，到点一看「才过 4 小时」就跳过（价格那个 2026-11-22
+// 15:00 就是这么错过的）。
 ;(async () => {
   const now = new Date()
   const slots = getSlots()
   const cached = readCached()
-  const needFetch =
-    !cached ||
-    cached.total == null ||
-    (isUpdateWindow(now, slots) &&
-      (!cached.updatedTs || cached.updatedTs < currentSlot(now, slots).getTime()))
-  // 注意：不能用“距上次超过 6 小时”来判断——手动在 App 里点一次刷新，
-  // updatedTs 就刷成现在，小组件到下一个更新点一看“才过 4 小时”
-  // 就直接跳过，自动更新就永远不跑（价格那个 2026-11-22 15:00
-  // 就是这么错过的，这里是同一个问题，一起改掉）。
+  const hasData = !!(cached && cached.total != null)
+  const lastTryTs = (cached && cached.lastTryTs) || 0
+  const sinceTry = lastTryTs > 0 ? Date.now() - lastTryTs : Number.MAX_SAFE_INTEGER
+
+  const slotTs = currentSlot(now, slots).getTime()
+  const slotKey = String(slotTs)
+  const failInSlot = cached && cached.failSlotTs === slotKey ? cached.failCount || 0 : 0
+
+  const needFetch = shouldFetch(cached, slotTs, sinceTry, failInSlot)
+
+  let shown: BeanData | null = hasData ? cached : null
+  let retry = false
+
   if (needFetch) {
     try {
       const data = await withTimeout(
         (async () => {
           const cookie = await getCookie()
           if (!cookie) throw new Error('还没拿到 Cookie')
-          return fetchBean(cookie)
+          const b = await fetchBean(cookie, { pageTimeoutMs: 5000 })
+          const ms = Date.now()
+          const out: BeanData = {
+            total: b.total,
+            nickname: b.nickname,
+            avatarUrl: b.avatarUrl,
+            days: b.days,
+            updatedAt: fmtTime(new Date(ms)),
+            updatedTs: ms,
+            fromCache: false,
+            error: '',
+            detailError: b.detailError,
+            detailDebug: b.detailDebug,
+          }
+          if (cached && cached.avatarPath) out.avatarPath = cached.avatarPath
+          return out
         })(),
-        20000,
+        FETCH_BUDGET_MS,
       )
-      if (cached && cached.avatarPath) data.avatarPath = cached.avatarPath
       saveCache(data)
       // Cookie 过期检查：总数拉到了但明细报了非 0 的 code（如 code=3），
       // 说明服务器拒了这次请求，大概率是 Cookie 过期，发一次通知提醒重抓；
@@ -735,46 +566,45 @@ function ErrorView({ message }: { message: string }) {
       } else {
         clearCookieExpiredFlag()
       }
-      Widget.present(<WidgetView data={data} />, {
-        reloadPolicy: {
-          policy: 'after',
-          date: nextSlot(new Date(), slots),
-        },
-      })
-      return
+      // 总数拿到了、明细没拿到：也算成功（有数可显示），
+      // 但安排一次 10 分钟后的重试，把 7 天走势补上。
+      retry = !!data.detailError
+      shown = data
     } catch (e) {
-      // 拉失败了就显示旧缓存，不报错、不转圈。
-      // 是 Cookie 过期的话发一次通知提醒重抓（只发一次，修好后才再发）。
+      // 拉失败：不转圈、不报错页，显示旧数据，但记下「这次试过了」，
+      // 10 分钟后再试，不用像以前那样白等 6 小时。
+      retry = true
       if (isCookieExpired(String(e), '')) {
         void notifyCookieExpired()
       }
-      if (cached && cached.total != null) {
+      if (cached) {
+        cached.lastTryTs = Date.now()
+        cached.lastTryAt = fmtTime(new Date())
+        cached.failCount = failInSlot + 1
+        cached.failSlotTs = slotKey
         cached.fromCache = true
-        Widget.present(<WidgetView data={cached} />, {
-          reloadPolicy: {
-            policy: 'after',
-            date: nextSlot(new Date(), slots),
-          },
-        })
-        return
+        try {
+          saveCache(cached)
+        } catch (e2) {}
+        shown = cached
       }
-      Widget.present(
-        <ErrorView message={'拉取失败：' + String(e) + '。打开一次 App 再试，Cookie 和京东价格那个小组件共用。'} />,
-      )
-      return
     }
   }
-  if (cached && cached.total != null) {
-    cached.fromCache = true
-    Widget.present(<WidgetView data={cached} />, {
-      reloadPolicy: {
-        policy: 'after',
-        date: nextSlot(new Date(), slots),
-      },
+
+  const nextReload = planNextReload(now, slots, retry)
+
+  // ⚠️ 整次运行只 present 一次，而且必须在所有耗时操作之后：
+  //    present 一返回上下文就被销毁，后面再写代码也不会执行。
+  if (shown && shown.total != null) {
+    Widget.present(<WidgetView data={shown} />, {
+      reloadPolicy: { policy: 'after', date: nextReload },
     })
     return
   }
+  // 这里以前没带刷新策略，默认 atEnd，系统可能再也不安排唤醒——
+  // 小组件从此「死」在错误页，只能靠打开 App 救回来。
   Widget.present(
     <ErrorView message="还没数据。打开一次 App，它会自动拉京豆数据并刷新小组件。" />,
+    { reloadPolicy: { policy: 'after', date: planNextReload(now, slots, true) } },
   )
 })()
