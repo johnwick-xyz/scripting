@@ -8,10 +8,12 @@
 // 抓包里的 timestamp 几分钟后就被服务端判为过期，所以重放必然失败。
 // 现在按官方前端逻辑现算签名，不再依赖抓包时那一刻。
 //
-// 另外 /user/sign/save 是幂等接口：今天已签过再提交，同样返回 code:0、flag:true。
-// 所以只看 save 的返回分不清「刚签上」和「早就签过」，必须先查 records 状态。
+// 另外重复签到时 /user/sign/save 的返回码并不固定：有时是 code:0 + flag:true（幂等），
+// 有时是别的错误码（小程序自己只会弹一句「请求失败」，看不出真实原因）。
+// 所以不能凭 save 的返回判成败，必须查 records 确认。
 //
-// 流程：读凭证 → 查 records 状态 → 未签则 save → 复查 records → 按复查结果通知
+// 流程：读凭证 → 查 records 状态 → 未签则 save（网络失败重试一次）
+//       → 复查 records → 按复查结果通知
 
 var STATE_KEY = 'naixue_state';
 
@@ -415,42 +417,83 @@ function main() {
     }
 
     // 未签或无法判定 → 提交（宁可多签一次也不漏签）
-    send(PATH_SAVE, state, { signDate: signDateStr() }, 18, function (s) {
-      if (s.error) {
-        finish('奈雪签到失败', '请求失败', s.error);
-        return;
-      }
-      var code = s.json ? s.json.code : undefined;
-      var msg = s.json ? String(s.json.message || s.json.msg || '') : '';
-      log('提交签到: HTTP ' + s.status + ' code=' + code + ' msg=' + msg);
+    submit(state, 2);
+  });
+}
 
-      if (s.json && code === 0) {
-        // 幂等接口，必须复查才知道是不是今天刚签上
-        check(state, function (signed2, second) {
-          if (signed2 === true) {
-            var c2 = signCountOf(second.json);
-            finish('奈雪签到成功', c2 ? '已连续签到 ' + c2 + ' 天' : '签到完成', '');
-          } else {
-            finish(
-              '奈雪签到未确认',
-              '已提交但复查没查到',
-              '多为服务端延迟，稍后可在小程序里确认'
-            );
-          }
-        });
-        return;
-      }
+// 提交签到。网络抖动很常见，失败先重试一次再判死。
+function submit(state, attemptsLeft) {
+  send(PATH_SAVE, state, { signDate: signDateStr() }, 18, function (s) {
+    if (s.error && attemptsLeft > 1) {
+      log('提交失败(' + s.error + ')，重试一次');
+      submit(state, attemptsLeft - 1);
+      return;
+    }
+    handleSubmit(state, s);
+  });
+}
 
-      if (ALREADY_SIGNED.test(msg) || ALREADY_SIGNED.test(s.text)) {
-        finish('奈雪签到', '今日已签到', msg);
-        return;
-      }
-      if (code === 1500000 || s.status === 401 || s.status === 403 || TOKEN_INVALID.test(msg)) {
-        finish('奈雪签到失败', '凭证已失效', '重新打开小程序进签到页，让脚本抓一次新 token');
-        return;
-      }
-      finish('奈雪签到失败', 'HTTP ' + s.status + (code != null ? ' code ' + code : ''), msg || s.text.slice(0, 120));
-    });
+// 处理提交结果。
+// 关键：/user/sign/save 拒绝「重复签到」时返回码不固定（1、1001、-1 都见过），
+// 小程序自己也只是弹一句「请求失败」。所以任何看不懂的失败都不能直接判死，
+// 必须先复查 records：已签就当成功，没签才报错。
+function handleSubmit(state, s) {
+  if (s.error) {
+    log('提交失败: ' + s.error);
+    verifyBeforeFail(state, '网络请求失败', s.error);
+    return;
+  }
+
+  var code = s.json ? s.json.code : undefined;
+  var msg = s.json ? String(s.json.message || s.json.msg || '') : '';
+  log('提交签到: HTTP ' + s.status + ' code=' + code + ' msg=' + msg);
+
+  if (s.json && code === 0) {
+    // 幂等接口，必须复查才知道是不是今天刚签上
+    verifySigned(state);
+    return;
+  }
+
+  if (ALREADY_SIGNED.test(msg) || ALREADY_SIGNED.test(s.text)) {
+    finish('奈雪签到', '今日已签到', msg);
+    return;
+  }
+
+  // 凭证问题就别浪费一次查询了，直接提示重抓
+  if (code === 1500000 || s.status === 401 || s.status === 403 || TOKEN_INVALID.test(msg)) {
+    finish('奈雪签到失败', '凭证已失效', '重新打开小程序进签到页，让脚本抓一次新 token');
+    return;
+  }
+
+  verifyBeforeFail(
+    state,
+    'HTTP ' + s.status + (code != null ? ' code ' + code : ''),
+    msg || s.text.slice(0, 120)
+  );
+}
+
+// 提交报错了，但真相可能是「其实已经签上了」（重复签到被服务端拒绝）。
+// 复查一次再决定报成功还是失败，避免误报。
+function verifyBeforeFail(state, reason, detail) {
+  check(state, function (signed, r) {
+    if (signed === true) {
+      var n = signCountOf(r.json);
+      finish('奈雪签到', '今日已签到', n ? '已连续签到 ' + n + ' 天' : '服务端已记录签到，不用重试');
+      return;
+    }
+    finish('奈雪签到失败', reason, detail);
+  });
+}
+
+// 提交返回成功 → 复查确认。只有复查确认才报「签到成功」。
+function verifySigned(state) {
+  check(state, function (signed, second) {
+    if (signed === true) {
+      var n = signCountOf(second.json);
+      finish('奈雪签到成功', n ? '已连续签到 ' + n + ' 天' : '签到完成', '');
+      return;
+    }
+    finish('奈雪签到未确认', '已提交但复查没查到', '多为服务端延迟，稍后可在小程序里确认');
   });
 }
 
