@@ -22,6 +22,11 @@ var PATH_SAVE = '/user/sign/save';
 var PATH_CONDITION = '/user/sign/condition';
 var PATH_RECORDS = '/user/sign/records';
 
+// Loon 的 $httpClient timeout 单位是「毫秒」，默认 5000。
+// 千万别按秒写：写 12 就是 12ms，请求 100% 报 Request timeout。
+var TIMEOUT_QUERY_MS = 8000;
+var TIMEOUT_SAVE_MS = 10000;
+
 // 小程序前端公开常量（不是账号凭证）
 var OPEN_ID_DEFAULT = 'QL6ZOftGzbziPlZwfiXM';
 var SIGN_KEY_NAIXUE = 'sArMTldQ9tqU19XIRDMWz7BO5WaeBnrezA';
@@ -276,7 +281,27 @@ function signRequest(common, params, nonce, timestamp) {
 
 /* ------------------------------ 请求 ------------------------------ */
 
-function send(path, state, extraParams, timeoutSeconds, callback) {
+// 记录哪条线路能用：null = 跟 Loon 路由规则走，'DIRECT' = 强制直连。
+// 第一次失败会自动换另一条重试，成功后记住它，后面的请求直接用。
+var NODE_HINT = null;
+
+// 发请求。失败会换线路再试一次（默认规则 ⇄ 直连），避免路由把请求卡死。
+function send(path, state, extraParams, timeoutMs, callback) {
+  requestOnce(path, state, extraParams, timeoutMs, NODE_HINT, function (r) {
+    if (!r.error) {
+      callback(r);
+      return;
+    }
+    var alt = NODE_HINT ? null : 'DIRECT';
+    log('线路失败(' + r.error.slice(0, 60) + ')，' + (NODE_HINT || '默认规则') + ' → ' + (alt || '默认规则') + ' 重试');
+    requestOnce(path, state, extraParams, timeoutMs, alt, function (r2) {
+      if (!r2.error) NODE_HINT = alt;
+      callback(r2);
+    });
+  });
+}
+
+function requestOnce(path, state, extraParams, timeoutMs, node, callback) {
   var stored = state.common || {};
   var common = {};
   var k;
@@ -329,19 +354,28 @@ function send(path, state, extraParams, timeoutSeconds, callback) {
     url: ORIGIN + path,
     headers: headers,
     body: JSON.stringify(body),
-    timeout: timeoutSeconds,
+    // ⚠️ Loon 的 $httpClient timeout 单位是「毫秒」，默认才 5000。
+    //    写成秒（比如 12）就等于 12 毫秒超时，请求必报
+    //    「Request timeout (LNHHTTPClientDomain Code=1)」。
+    timeout: timeoutMs,
   };
 
-  log('POST ' + path + ' params=' + JSON.stringify(params));
+  // node 不填 = 跟 Loon 的路由规则；填 'DIRECT' = 强制直连
+  if (node) options.node = node;
+
+  var startedAt = Date.now();
+  log('POST ' + path + ' timeout=' + timeoutMs + 'ms node=' + (node || '默认') + ' params=' + JSON.stringify(params));
 
   $httpClient.post(options, function (error, response, data) {
+    var cost = Date.now() - startedAt;
     var status = response ? Number(response.status || response.statusCode || 0) : 0;
     var text = typeof data === 'string' ? data : data == null ? '' : String(data);
     var json = null;
     try {
       json = JSON.parse(text);
     } catch (e) {}
-    callback({ error: error ? String(error) : '', status: status, text: text, json: json });
+    log('响应 ' + path + ' 耗时=' + cost + 'ms status=' + status + ' error=' + (error ? String(error) : '无'));
+    callback({ error: error ? String(error) : '', status: status, text: text, json: json, cost: cost });
   });
 }
 
@@ -377,7 +411,7 @@ function signCountOf(json) {
 }
 
 function check(state, callback) {
-  send(PATH_RECORDS, state, { startDate: monthStartStr() }, 12, function (r) {
+  send(PATH_RECORDS, state, { startDate: monthStartStr() }, TIMEOUT_QUERY_MS, function (r) {
     var signed = parseSigned(r.json);
     log('查询状态: HTTP ' + r.status + ' signed=' + signed + ' count=' + signCountOf(r.json));
     if (r.json) {
@@ -417,18 +451,14 @@ function main() {
     }
 
     // 未签或无法判定 → 提交（宁可多签一次也不漏签）
-    submit(state, 2);
+    submit(state);
   });
 }
 
 // 提交签到。网络抖动很常见，失败先重试一次再判死。
-function submit(state, attemptsLeft) {
-  send(PATH_SAVE, state, { signDate: signDateStr() }, 18, function (s) {
-    if (s.error && attemptsLeft > 1) {
-      log('提交失败(' + s.error + ')，重试一次');
-      submit(state, attemptsLeft - 1);
-      return;
-    }
+function submit(state) {
+  // send 内部已经带一次换线路重试，这里不再叠加，免得一次失败打四五个请求
+  send(PATH_SAVE, state, { signDate: signDateStr() }, TIMEOUT_SAVE_MS, function (s) {
     handleSubmit(state, s);
   });
 }
