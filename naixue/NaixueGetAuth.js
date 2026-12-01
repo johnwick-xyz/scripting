@@ -1,56 +1,244 @@
 // NaixueGetAuth.js
-// 奈雪点单小程序凭证 + 签到请求抓取（Loon http-request 脚本）
-// 配合 Naixue.lpx 使用。参考樱花佬 Sliverkiss 的 naixue.js：
-//   域名 tm-web.pin-dao.cn，打开小程序 → 我的 → 签到页面，抓 Cookie（ck）。
-// 抓两样东西：
-//  1. 认证信息：请求头里的 Cookie / Authorization / token 类字段，存下来给每日签到用
-//  2. 签到请求本身：URL 带 sign / checkin 字样的 POST 请求，把 URL+方法+请求头+请求体整个存下来，
-//     定时脚本（NaixueSign.js）直接重放这个请求，不用知道接口细节
-// 凭证只在第一次抓到时通知一次；签到请求每次变化都通知（手动签到一次就确认抓到了）
+// 奈雪点单小程序凭证抓取（Loon http-request / http-response 脚本）
+//
+// 为什么不能只抓 Cookie：奈雪的鉴权靠请求头 Authorization: Bearer xxx（accessToken），
+// 签到接口还要用 openId + 门店参数算签名。所以这里抓四样：
+//   1. token        —— Authorization 头（去掉 Bearer）
+//   2. openId       —— 请求体 common.openId（签名要用，优先级高于脚本里的默认常量）
+//   3. common       —— platform/version/imei/osn/sv/lat/lng/lang/currency/timeZone
+//   4. params       —— brand/storeId/stallType/cityId 等门店参数（没有 brand 签不了）
+//
+// token 只在变化时通知；门店参数变化单独通知一次。
+// 响应阶段只把 records/condition 的原始响应截断存下来，方便核对字段，不改写响应。
 
-const COOKIE_KEY = 'naixue_cookie';
-const TOKEN_KEY = 'naixue_token';
-const SIGN_REQ_KEY = 'naixue_sign_req';   // POST 签到请求（定时重放用）
-const SIGN_INFO_KEY = 'naixue_sign_info'; // GET 签到状态请求（仅记录，不重放）
+var STATE_KEY = 'naixue_state';
+var RAW_LIMIT = 800;
 
-function save(key, value, title, subtitle, notifyAlways) {
-  if (!value) return false;
-  const old = $persistentStore.read(key);
-  if (old === value) return false;
-  $persistentStore.write(value, key);
-  if (notifyAlways || !old) $notification.post(title, subtitle || '', '');
-  return true;
+var COMMON_KEYS = ['platform', 'version', 'imei', 'osn', 'sv', 'lat', 'lng', 'lang', 'currency', 'timeZone'];
+var PARAM_KEYS = ['brand', 'storeId', 'stallType', 'cityId', 'shopId', 'storeCode', 'orderType'];
+
+var finished = false;
+function doneOnce() {
+  if (finished) return;
+  finished = true;
+  $done({});
 }
 
-const url = $request.url || '';
-const headers = $request.headers || {};
-const method = ($request.method || 'GET').toUpperCase();
+function log(msg) {
+  console.log('[奈雪抓包] ' + msg);
+}
 
-// 1. Cookie（Sliverkiss 说的 ck；打开「我的 / 签到页」时 base-userinfo 会带上它）
-const cookie = headers['Cookie'] || headers['cookie'];
-if (cookie) save(COOKIE_KEY, cookie, '奈雪 Cookie 已抓取', '每日签到能用了', false);
-
-// 2. Token 类请求头
-const token =
-  headers['Authorization'] || headers['authorization'] ||
-  headers['token'] || headers['Token'] ||
-  headers['appToken'] || headers['apptoken'] ||
-  headers['accessToken'] || headers['access-token'] || '';
-if (token) save(TOKEN_KEY, token, '奈雪 Token 已抓取', '每日签到能用了', false);
-
-// 3. 签到请求：URL 里「/sign…」或「/checkin…」这种路径段才算，
-// 不能只含 sign 子串——不然 /design、/assign 这类接口也会误抓，
-// 把签到请求覆盖掉就重放错了。
-// 注意 /signal、/signature 不是签到（sign 后面跟了小写字母 al…），
-// /signin、/signIn 才是（sign 后面是 in 或大写字母）。
-if (/\/(?:[Ss]ign(?:(?![a-z])|[Ii]n)|[Cc]heck[-_]?[Ii]n)/.test(url)) {
-  const req = { url: url, method: method, headers: headers, body: $request.body || '' };
-  const raw = JSON.stringify(req);
-  if (method === 'POST') {
-    save(SIGN_REQ_KEY, raw, '奈雪签到请求已记录', '明天 9:00 自动签到', true);
-  } else {
-    save(SIGN_INFO_KEY, raw, '奈雪签到状态请求已记录', '', true);
+function safeParse(text) {
+  if (!text || typeof text !== 'string') return null;
+  try {
+    return JSON.parse(text);
+  } catch (e) {
+    return null;
   }
 }
 
-$done({});
+function readState() {
+  var raw = $persistentStore.read(STATE_KEY);
+  if (!raw) return null;
+  var s = safeParse(raw);
+  return s && typeof s === 'object' ? s : null;
+}
+
+function writeState(next) {
+  return $persistentStore.write(JSON.stringify(next), STATE_KEY) !== false;
+}
+
+function getHeader(headers, name) {
+  if (!headers) return '';
+  var lower = name.toLowerCase();
+  var keys = Object.keys(headers);
+  for (var i = 0; i < keys.length; i++) {
+    if (String(keys[i]).toLowerCase() === lower) return headers[keys[i]];
+  }
+  return '';
+}
+
+function pickCommon(source, previous) {
+  var out = {};
+  var i;
+  var k;
+  for (i = 0; i < COMMON_KEYS.length; i++) {
+    k = COMMON_KEYS[i];
+    if (source && source[k] !== undefined && source[k] !== null && source[k] !== '') out[k] = source[k];
+  }
+  // 之前抓到过、这次没带的字段沿用旧值（比如 lat/lng 不是每个请求都带）
+  if (previous) {
+    for (i = 0; i < COMMON_KEYS.length; i++) {
+      k = COMMON_KEYS[i];
+      if (out[k] === undefined && previous[k] !== undefined && previous[k] !== '') out[k] = previous[k];
+    }
+  }
+  return out;
+}
+
+function pickParams(source, previous) {
+  var out = {};
+  var i;
+  var k;
+  if (previous) {
+    for (k in previous) if (Object.prototype.hasOwnProperty.call(previous, k)) out[k] = previous[k];
+  }
+  if (source) {
+    for (i = 0; i < PARAM_KEYS.length; i++) {
+      k = PARAM_KEYS[i];
+      if (source[k] !== undefined && source[k] !== null && source[k] !== '') out[k] = source[k];
+    }
+    // 其它数字型参数也留着（服务端可能还要，多带不影响）
+    for (k in source) {
+      if (!Object.prototype.hasOwnProperty.call(source, k)) continue;
+      var v = source[k];
+      if (typeof v === 'number' || typeof v === 'string') {
+        if (out[k] === undefined) out[k] = v;
+      }
+    }
+  }
+  delete out.signDate;
+  delete out.startDate;
+  return out;
+}
+
+function describeParams(p) {
+  if (!p) return '';
+  var parts = [];
+  if (p.brand != null) parts.push('brand=' + p.brand);
+  if (p.storeId != null) parts.push('storeId=' + p.storeId);
+  if (p.stallType) parts.push('stallType=' + p.stallType);
+  if (p.cityId != null) parts.push('cityId=' + p.cityId);
+  return parts.join(' ');
+}
+
+/* ------------------------------ 响应阶段：只记录，不改写 ------------------------------ */
+
+function captureResponse() {
+  try {
+    var text = typeof $response.body === 'string' ? $response.body : '';
+    var url = String(($request && $request.url) || '');
+    var json = safeParse(text);
+    if (json) {
+      var isRecords = url.indexOf('/user/sign/records') >= 0;
+      var isCondition = url.indexOf('/user/sign/condition') >= 0;
+      if (isRecords || isCondition) {
+        var base = readState() || {};
+        if (isRecords) {
+          base.lastRecordsRaw = text.slice(0, RAW_LIMIT);
+          base.lastRecordsAt = new Date().toISOString();
+        } else {
+          base.lastConditionRaw = text.slice(0, RAW_LIMIT);
+          base.lastConditionAt = new Date().toISOString();
+        }
+        writeState(base);
+        log((isRecords ? 'records' : 'condition') + ' 响应已记录');
+      }
+    }
+  } catch (e) {
+    log('记录响应失败: ' + String((e && e.message) || e));
+  } finally {
+    doneOnce();
+  }
+}
+
+/* ------------------------------ 请求阶段：抓凭证与参数 ------------------------------ */
+
+function captureRequest() {
+  try {
+    var headers = ($request && $request.headers) || {};
+    var url = String(($request && $request.url) || '');
+
+    // token 也可能出现在 URL 的 accessToken 参数里
+    var token = String(getHeader(headers, 'Authorization') || '').trim();
+    if (/^bearer\s+/i.test(token)) token = token.replace(/^bearer\s+/i, '').trim();
+    if (!token) {
+      var m = /[?&]accessToken=([^&\s]+)/.exec(url);
+      if (m) {
+        try {
+          token = decodeURIComponent(m[1]);
+        } catch (e) {
+          token = m[1];
+        }
+      }
+    }
+
+    log(
+      '状态 token=' + (token ? token.length : 0) +
+      ' 接口=' + url.split('?')[0]
+    );
+
+    if (!token) {
+      // 未登录的请求没有凭证，直接放行
+      doneOnce();
+      return;
+    }
+
+    var body = safeParse(typeof ($request.body) === 'string' ? $request.body : '');
+    var prev = readState() || {};
+
+    var next = {};
+    var k;
+    for (k in prev) if (Object.prototype.hasOwnProperty.call(prev, k)) next[k] = prev[k];
+
+    next.token = token;
+    next.capturedAt = new Date().toISOString();
+    next.common = pickCommon((body && body.common) || null, prev.common);
+    next.params = pickParams((body && body.params) || null, prev.params);
+
+    // openId：请求体里有就用真实的，比脚本里的默认常量可靠
+    var openId = (body && body.common && body.common.openId) || '';
+    if (!openId) {
+      var mo = /[?&]openId=([^&\s]+)/.exec(url);
+      if (mo) openId = decodeURIComponent(mo[1]);
+    }
+    if (openId) next.openId = String(openId);
+
+    var ua = getHeader(headers, 'User-Agent') || (prev.headers && prev.headers['User-Agent']) || '';
+    var referer = getHeader(headers, 'Referer') || (prev.headers && prev.headers.Referer) || '';
+    next.headers = {};
+    if (ua) next.headers['User-Agent'] = ua;
+    if (referer) next.headers.Referer = String(referer).split('?')[0];
+
+    if (!writeState(next)) {
+      log('写入 state 失败');
+      doneOnce();
+      return;
+    }
+
+    var tokenChanged = !prev.token || prev.token !== token;
+    var paramsChanged = JSON.stringify(prev.params || {}) !== JSON.stringify(next.params || {});
+
+    if (tokenChanged) {
+      log('已保存 accessToken, len=' + token.length);
+      $notification.post('奈雪凭证已抓取', 'accessToken 已更新', '定时签到可以用了');
+    } else if (paramsChanged) {
+      log('已更新门店参数: ' + describeParams(next.params));
+      $notification.post('奈雪签到参数已更新', describeParams(next.params) || '门店信息已保存', '');
+    } else {
+      log('凭证与参数无变化');
+    }
+
+    if (next.params && next.params.brand != null) {
+      log('门店参数齐全, brand=' + next.params.brand);
+    } else {
+      log('缺少 brand，请再进一次签到页或点单页');
+    }
+  } catch (e) {
+    log('抓取失败: ' + String((e && e.message) || e));
+  } finally {
+    doneOnce();
+  }
+}
+
+/* ------------------------------ 入口 ------------------------------ */
+
+if (typeof $response !== 'undefined') {
+  captureResponse();
+} else if (typeof $request !== 'undefined') {
+  captureRequest();
+} else {
+  // 被手动运行时（没有请求上下文），只提示，不报错
+  $notification.post('奈雪抓包', '这个脚本要在请求里自动运行', '打开小程序进签到页即可');
+  $done({});
+}

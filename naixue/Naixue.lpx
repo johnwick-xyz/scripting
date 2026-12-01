@@ -1,10 +1,16 @@
 #!name=奈雪签到
-#!desc=抓取奈雪点单小程序的登录凭证与签到请求，每天 9:00 自动签到
+#!desc=抓取奈雪点单小程序的 accessToken 与门店参数，每天 9:00 自动签到（动态签名）
 #!author=MJ
 
 [MITM]
 hostname = tm-web.pin-dao.cn, *.pin-dao.cn
 
 [Script]
-http-request ^https://[^/]*\.pin-dao\.cn/ tag=奈雪凭证抓取, script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/naixue/NaixueGetAuth.js, requires-body=true
+# 请求阶段：抓 accessToken（Authorization）、openId、设备参数、门店参数
+http-request ^https://tm-web\.pin-dao\.cn(:[0-9]+)?/(user|naixue|coupon|chayuan)/ tag=奈雪凭证抓取, script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/naixue/NaixueGetAuth.js, requires-body=true
+
+# 响应阶段：只记录签到状态接口的原始响应（核对字段用），不改写
+http-response ^https://tm-web\.pin-dao\.cn(:[0-9]+)?/user/sign/(condition|records) tag=奈雪状态记录, script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/naixue/NaixueGetAuth.js, requires-body=true
+
+# 每天 9:00 自动签到（先查状态，已签就跳过；未签才提交）
 cron "0 9 * * *" script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/naixue/NaixueSign.js, tag=奈雪每日签到
