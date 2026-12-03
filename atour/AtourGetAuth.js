@@ -1,49 +1,108 @@
 // AtourGetAuth.js
 // 亚朵 App 凭证 + 签到请求抓取（Loon http-request 脚本）
-// 配合 Atour.lpx 使用。抓两样东西：
-//  1. 认证信息：请求头里的 Cookie / Authorization / token 类字段，存下来给每日签到用
-//  2. 签到请求本身：URL 带 sign / checkin 字样的 POST 请求，把 URL+方法+请求头+请求体整个存下来，
-//     定时脚本（AtourSign.js）直接重放这个请求，不用知道接口细节
-// 凭证只在第一次抓到时通知一次；签到请求每次变化都通知（手动签到一次就确认抓到了）
+//
+// 参考 Sakura 樱花交流会 / Sliverkiss 的签到模板，吸收了三个做法：
+//   1. 多账号用数组 + 下标，抓包前指定存到第几个号（Loon Argument 里的"账号下标"）
+//   2. 每个账号存一份"可重放的完整请求"，签到脚本直接拿来重放
+//   3. 内容没变化就不重复写、不重复通知
+//
+// 保留上一版的防误抓设计：
+//   - 只在 URL 的 path 里找 sign / checkin，不碰 ?sign= 这类签名参数
+//   - 二进制 / 超大 body 不落盘
 
-const COOKIE_KEY = 'atour_cookie';
-const TOKEN_KEY = 'atour_token';
-const SIGN_REQ_KEY = 'atour_sign_req';   // POST 签到请求（定时重放用）
-const SIGN_INFO_KEY = 'atour_sign_info'; // GET 签到状态请求（仅记录，不重放）
+var ACCOUNTS_KEY = 'atour_accounts';
+var MAX_BODY = 64 * 1024;
 
-function save(key, value, title, subtitle, notifyAlways) {
-  if (!value) return false;
-  const old = $persistentStore.read(key);
-  if (old === value) return false;
-  $persistentStore.write(value, key);
-  if (notifyAlways || !old) $notification.post(title, subtitle || '', '');
-  return true;
+function stable(o) {
+  if (o === null || typeof o !== 'object') return JSON.stringify(o);
+  if (Array.isArray(o)) {
+    return '[' + o.map(stable).join(',') + ']';
+  }
+  var keys = Object.keys(o).sort();
+  return '{' + keys.map(function (k) {
+    return JSON.stringify(k) + ':' + stable(o[k]);
+  }).join(',') + '}';
 }
 
-const url = $request.url || '';
-const headers = $request.headers || {};
-const method = ($request.method || 'GET').toUpperCase();
+function readAccounts() {
+  var s = $persistentStore.read(ACCOUNTS_KEY);
+  if (!s) return [];
+  try {
+    var a = JSON.parse(s);
+    return Array.isArray(a) ? a : [];
+  } catch (e) {
+    return [];
+  }
+}
 
-// 1. Cookie
-const cookie = headers['Cookie'] || headers['cookie'];
-if (cookie) save(COOKIE_KEY, cookie, '亚朵 Cookie 已抓取', '每日签到能用了', false);
+// body 只接受可打印文本，二进制和超大内容丢弃
+function safeBody(body) {
+  if (!body) return '';
+  if (typeof body === 'string') {
+    return body.length > MAX_BODY ? '' : body;
+  }
+  var len = body.byteLength || body.length || 0;
+  if (!len || len > MAX_BODY) return '';
+  var s = '';
+  for (var i = 0; i < len; i++) s += String.fromCharCode(body[i]);
+  if (/[\x00-\x08\x0e-\x1f]/.test(s)) return '';
+  return s;
+}
 
-// 2. Token 类请求头
-const token =
-  headers['Authorization'] || headers['authorization'] ||
-  headers['token'] || headers['Token'] ||
-  headers['appToken'] || headers['apptoken'] ||
-  headers['accessToken'] || headers['access-token'] || '';
-if (token) save(TOKEN_KEY, token, '亚朵 Token 已抓取', '每日签到能用了', false);
+var url = $request.url || '';
+var headers = $request.headers || {};
+var method = ($request.method || 'GET').toUpperCase();
 
-// 3. 签到请求：URL 含 sign / checkin / check-in
-if (/sign|check[-_]?in/i.test(url)) {
-  const req = { url: url, method: method, headers: headers, body: $request.body || '' };
-  const raw = JSON.stringify(req);
-  if (method === 'POST') {
-    save(SIGN_REQ_KEY, raw, '亚朵签到请求已记录', '明天 8:00 自动签到', true);
-  } else {
-    save(SIGN_INFO_KEY, raw, '亚朵签到状态请求已记录', '', true);
+// 账号下标由 .lpx 的 argument={Atour-Index} 传入
+var idx = parseInt(typeof $argument === 'string' ? $argument : '', 10);
+if (isNaN(idx) || idx < 0) idx = 0;
+
+// 只看 path：去掉 协议+域名、query、hash
+var path = url.replace(/^https?:\/\/[^/]+/i, '');
+path = path.split('?')[0].split('#')[0].toLowerCase();
+
+// checkin 系列直接认；sign 要排除 design / assign / signature 这类误伤词
+var hasCheckin = /check[-_]?in/.test(path);
+var hasSign = /sign/.test(path) && !/(design|assign|consign|signature|resign|signal)/.test(path);
+var isSignPath = hasCheckin || hasSign;
+
+var list = readAccounts();
+var account = list[idx] || {};
+var before = stable(account);
+
+// 1. 凭证：任何请求都更新（遍历所有头，大小写不敏感）
+var cookie = '';
+var token = '';
+Object.keys(headers).forEach(function (k) {
+  var v = headers[k];
+  if (!v || typeof v !== 'string') return;
+  var lk = k.toLowerCase();
+  if (!cookie && lk === 'cookie') cookie = v;
+  if (!token && (lk === 'authorization' || /token/.test(lk))) token = v;
+});
+if (cookie) account.cookie = cookie;
+if (token) account.token = token;
+
+// 2. 签到请求：只在签到路径 + POST 时更新
+if (isSignPath && method === 'POST') {
+  account.url = url;
+  account.method = method;
+  account.headers = headers;
+  account.body = safeBody($request.body);
+  account.ts = Date.now();
+  account.host = (url.match(/^https?:\/\/([^/]+)/i) || [])[1] || '';
+}
+
+if (before !== stable(account)) {
+  list[idx] = account;
+  var ok = $persistentStore.write(JSON.stringify(list), ACCOUNTS_KEY);
+
+  if (ok === false) {
+    $notification.post('亚朵抓取失败', '写入本地存储失败', '账号 ' + idx);
+  } else if (isSignPath && method === 'POST') {
+    $notification.post('亚朵签到请求已记录', '账号 ' + idx + ' · POST ' + path, '');
+  } else if (cookie || token) {
+    $notification.post('亚朵凭证已更新', '账号 ' + idx, '');
   }
 }
 

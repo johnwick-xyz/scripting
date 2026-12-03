@@ -1,10 +1,21 @@
 #!name=亚朵签到
-#!desc=抓取亚朵 App 的登录凭证与签到请求，每天 8:00 自动签到
+#!desc=抓取亚朵 App 登录凭证与签到请求，每天自动签到（支持多账号）
 #!author=MJ
 
+[Argument]
+Atour-Cron = input, "0 8 * * *", tag=签到时间, desc=5 段 cron，默认每天 8:00
+Atour-Index = input, "0", tag=账号下标, desc=多账号时抓包前改这个：第一个号 0，第二个号 1
+Atour-Enable = switch, true, false, tag=启用签到, desc=关闭后只抓包、不签到
+
 [MITM]
-hostname = yaduo.com, *.yaduo.com
+hostname = *.yaduo.com, yaduo.com
 
 [Script]
-http-request ^https?://[^/]*\.yaduo\.com/ tag=亚朵凭证抓取, script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/atour/AtourGetAuth.js, requires-body=true
-cron "0 8 * * *" script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/atour/AtourSign.js, tag=亚朵每日签到
+# 1) 抓凭证：覆盖亚朵全部请求，只读请求头，不缓冲 body
+http-request ^https?://([^/]+\.)?yaduo\.com/ script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/atour/AtourGetAuth.js, argument={Atour-Index}, requires-body=false, timeout=10, tag=亚朵凭证抓取, enable=true
+
+# 2) 抓签到请求：只匹配 path 里含 sign / checkin 的请求，才需要 body
+http-request ^https?://([^/]+\.)?yaduo\.com/[^?]*(sign|checkin|check-in) script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/atour/AtourGetAuth.js, argument={Atour-Index}, requires-body=true, timeout=10, tag=亚朵签到请求抓取, enable=true
+
+# 3) 定时签到
+cron {Atour-Cron} script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/atour/AtourSign.js, timeout=60, tag=亚朵每日签到, enable={Atour-Enable}
