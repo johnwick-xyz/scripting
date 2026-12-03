@@ -11,7 +11,33 @@
 //   - 二进制 / 超大 body 不落盘
 
 var ACCOUNTS_KEY = 'atour_accounts';
+var RECENT_KEY = 'atour_recent';
 var MAX_BODY = 64 * 1024;
+var MAX_RECENT = 25;
+var DEBUG_RECENT = true; // 排查完可以改成 false，省掉每次写记录的开销
+
+// 记录最近经过亚朵域名的请求（只存 方法+域名+路径），
+// 用来在"抓不到签到请求"时反查 App 真正调了哪些接口
+function pushRecent(host, path, method) {
+  if (!DEBUG_RECENT) return;
+  // 日志 / 错误上报这类噪音不记，免得把真正的业务请求挤掉
+  if (/snssdk|sentry|monitor|track|analytic/i.test(host)) return;
+  try {
+    var arr = [];
+    var s = $persistentStore.read(RECENT_KEY);
+    if (s) {
+      var p = JSON.parse(s);
+      if (Array.isArray(p)) arr = p;
+    }
+    var sig = method + ' ' + host + path;
+    arr = arr.filter(function (x) {
+      return (x.m + ' ' + x.h + x.p) !== sig;
+    });
+    arr.push({ m: method, h: host, p: path });
+    if (arr.length > MAX_RECENT) arr = arr.slice(arr.length - MAX_RECENT);
+    $persistentStore.write(JSON.stringify(arr), RECENT_KEY);
+  } catch (e) {}
+}
 
 function stable(o) {
   if (o === null || typeof o !== 'object') return JSON.stringify(o);
@@ -58,6 +84,7 @@ var idx = parseInt(typeof $argument === 'string' ? $argument : '', 10);
 if (isNaN(idx) || idx < 0) idx = 0;
 
 // 只看 path：去掉 协议+域名、query、hash
+var host = (url.match(/^https?:\/\/([^/]+)/i) || [])[1] || '';
 var path = url.replace(/^https?:\/\/[^/]+/i, '');
 path = path.split('?')[0].split('#')[0].toLowerCase();
 
@@ -105,5 +132,8 @@ if (before !== stable(account)) {
     $notification.post('亚朵凭证已更新', '账号 ' + idx, '');
   }
 }
+
+// 不管匹配不匹配，都留一条最近请求记录，方便反查
+pushRecent(host, path, method);
 
 $done({});
