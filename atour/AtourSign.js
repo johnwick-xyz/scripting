@@ -26,6 +26,25 @@ function recentLines(n) {
   }
 }
 
+// 把 Loon 的错误对象/字符串整理成可读文本，不提前截断
+function describeErr(err) {
+  if (!err) return '未知错误';
+  if (typeof err === 'string') return err;
+  var s = [];
+  if (err.domain) s.push('Domain=' + err.domain);
+  if (err.code !== undefined) s.push('Code=' + err.code);
+  if (err.localizedDescription) s.push(err.localizedDescription);
+  if (err.message) s.push(err.message);
+  if (!s.length) {
+    try {
+      return JSON.stringify(err);
+    } catch (e) {
+      return String(err);
+    }
+  }
+  return s.join(' ');
+}
+
 function pickMsg(o) {
   if (!o || typeof o !== 'object') return '';
   var list = [o.msg, o.message, o.errmsg, o.errMsg, o.tips, o.desc];
@@ -78,7 +97,7 @@ function replay(acc) {
 
     var cb = function (err, resp, data) {
       if (err) {
-        resolve({ ok: false, msg: '请求失败 ' + String(err).slice(0, 60) });
+        resolve({ ok: false, msg: '请求失败: ' + describeErr(err) });
         return;
       }
 
@@ -150,9 +169,9 @@ function replay(acc) {
       }
       try {
         var r = await replay(t.acc);
-        results.push({ idx: t.idx, ok: r.ok, msg: r.msg });
+        results.push({ idx: t.idx, ok: r.ok, msg: r.msg, url: t.acc.url });
       } catch (e) {
-        results.push({ idx: t.idx, ok: false, msg: String(e).slice(0, 80) });
+        results.push({ idx: t.idx, ok: false, msg: String(e).slice(0, 80), url: t.acc.url });
       }
     }
 
@@ -168,10 +187,15 @@ function replay(acc) {
 
     if (results.length === 1) {
       var one = results[0];
+      var detail = one.msg;
+      if (!one.ok && one.url) {
+        var shortUrl = one.url.length > 90 ? one.url.slice(0, 90) + '…' : one.url;
+        detail = shortUrl + '\n' + detail;
+      }
       $notification.post(
         one.ok ? '亚朵签到成功' : '亚朵签到失败',
         '账号 ' + one.idx,
-        one.msg
+        detail
       );
       $done();
       return;
