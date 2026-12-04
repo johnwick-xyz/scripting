@@ -93,6 +93,10 @@ var hasCheckin = /check[-_]?in/.test(path);
 var hasSign = /sign/.test(path) && !/(design|assign|consign|signature|resign|signal)/.test(path);
 var isSignPath = hasCheckin || hasSign;
 
+// 查询类接口（拉签到状态、会员信息）不当作签到动作，避免把"看状态"重放成"签到"
+var QUERY_LIKE = /(indexinfo|getmemberinfo|getuserinfo|status|query|detail|list|\/info)/i;
+var isSignAction = isSignPath && !QUERY_LIKE.test(path) && (method === 'POST' || method === 'GET');
+
 var list = readAccounts();
 var account = list[idx] || {};
 var before = stable(account);
@@ -110,14 +114,17 @@ Object.keys(headers).forEach(function (k) {
 if (cookie) account.cookie = cookie;
 if (token) account.token = token;
 
-// 2. 签到请求：只在签到路径 + POST 时更新
-if (isSignPath && method === 'POST') {
-  account.url = url;
-  account.method = method;
-  account.headers = headers;
-  account.body = safeBody($request.body);
-  account.ts = Date.now();
-  account.host = (url.match(/^https?:\/\/([^/]+)/i) || [])[1] || '';
+// 2. 签到请求：POST 优先；没有 POST 时用 GET 兜底（有些签到是 GET 带参）
+if (isSignAction) {
+  var keepPost = account.method === 'POST';
+  if (method === 'POST' || !account.url || !keepPost) {
+    account.url = url;
+    account.method = method;
+    account.headers = headers;
+    account.body = safeBody($request.body);
+    account.ts = Date.now();
+    account.host = host;
+  }
 }
 
 if (before !== stable(account)) {
@@ -126,8 +133,8 @@ if (before !== stable(account)) {
 
   if (ok === false) {
     $notification.post('亚朵抓取失败', '写入本地存储失败', '账号 ' + idx);
-  } else if (isSignPath && method === 'POST') {
-    $notification.post('亚朵签到请求已记录', '账号 ' + idx + ' · POST ' + path, '');
+  } else if (isSignAction) {
+    $notification.post('亚朵签到请求已记录', '账号 ' + idx + ' · ' + method + ' ' + path, '');
   } else if (cookie || token) {
     $notification.post('亚朵凭证已更新', '账号 ' + idx, '');
   }
