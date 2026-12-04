@@ -9,6 +9,22 @@
 // 单个账号时，通知保持原样，不再套树形。
 
 var ACCOUNTS_KEY = 'atour_accounts';
+var RECENT_KEY = 'atour_recent';
+
+// 抓不到请求时，把最近经过亚朵域名的请求打出来，方便反查签到接口
+function recentLines(n) {
+  try {
+    var arr = JSON.parse($persistentStore.read(RECENT_KEY) || '[]');
+    if (!Array.isArray(arr) || !arr.length) {
+      return ['（无记录：一条 yaduo.com 请求都没抓到，检查 MITM）'];
+    }
+    return arr.slice(-n).map(function (r) {
+      return r.m + ' ' + r.h + r.p;
+    });
+  } catch (e) {
+    return ['（最近请求读取失败）'];
+  }
+}
 
 function pickMsg(o) {
   if (!o || typeof o !== 'object') return '';
@@ -113,7 +129,7 @@ function replay(acc) {
   var list = readAccounts();
 
   if (!list.length) {
-    $notification.post('亚朵签到', '还没抓到签到请求', '先在亚朵 App 里手动签到一次，抓到后按设定时间自动签');
+    $notification.post('亚朵签到', '还没抓到签到请求', recentLines(6).join('\n'));
     $done();
     return;
   }
@@ -138,6 +154,16 @@ function replay(acc) {
       } catch (e) {
         results.push({ idx: t.idx, ok: false, msg: String(e).slice(0, 80) });
       }
+    }
+
+    // 全部账号都没有可重放请求时，直接给最近请求清单
+    var noUrl = results.filter(function (r) {
+      return !r.ok && r.msg === '没有可重放的签到请求';
+    }).length;
+    if (noUrl && noUrl === results.length) {
+      $notification.post('亚朵签到', '没有可重放的签到请求', recentLines(6).join('\n'));
+      $done();
+      return;
     }
 
     if (results.length === 1) {

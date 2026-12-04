@@ -17,5 +17,5 @@ http-request ^https?://([^/]+\.)?yaduo\.com/ script-path=https://raw.githubuserc
 # 2) 抓签到请求：只匹配 path 里含 sign / checkin 的请求，才需要 body
 http-request ^https?://([^/]+\.)?yaduo\.com/[^?]*(sign|checkin|check-in) script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/atour/AtourGetAuth.js, argument={Atour-Index}, requires-body=true, timeout=10, tag=亚朵签到请求抓取, enable=true
 
-# 3) 定时签到
+# 3) 定时签到（抓不到请求时，通知里会直接列出最近请求，不用另外点自检）
 cron {Atour-Cron} script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/atour/AtourSign.js, timeout=60, tag=亚朵每日签到, enable={Atour-Enable}
