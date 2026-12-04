@@ -95,10 +95,28 @@ var isSignPath = hasCheckin || hasSign;
 
 // 查询类接口（拉签到状态、会员信息）不当作签到动作，避免把"看状态"重放成"签到"
 var QUERY_LIKE = /(indexinfo|getmemberinfo|getuserinfo|status|query|detail|list|\/info)/i;
-var isSignAction = isSignPath && !QUERY_LIKE.test(path) && (method === 'POST' || method === 'GET');
+
+// CDN / 静态资源域名：路径里也可能带 sign（比如 /activity/sign/index.html），但不是接口
+var isCdnHost = /qiniu|cdn|static|assets|img\d*|\.oss|oss-|alicdn/i.test(host);
+
+var isSignAction =
+  isSignPath &&
+  !QUERY_LIKE.test(path) &&
+  !isCdnHost &&
+  (method === 'POST' || method === 'GET');
 
 var list = readAccounts();
 var account = list[idx] || {};
+
+// 清掉之前误存的 CDN 静态资源（比如 qiniu 上的签到 H5），它们不是接口
+if (account.url && /qiniu|cdn|static|assets|img\d*|alicdn/i.test(account.url)) {
+  delete account.url;
+  delete account.method;
+  delete account.headers;
+  delete account.body;
+  delete account.host;
+}
+
 var before = stable(account);
 
 // 1. 凭证：任何请求都更新（遍历所有头，大小写不敏感）
