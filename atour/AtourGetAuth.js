@@ -96,20 +96,25 @@ var isSignPath = hasCheckin || hasSign;
 // 查询类接口（拉签到状态、会员信息）不当作签到动作，避免把"看状态"重放成"签到"
 var QUERY_LIKE = /(indexinfo|getmemberinfo|getuserinfo|status|query|detail|list|\/info)/i;
 
-// CDN / 静态资源域名：路径里也可能带 sign（比如 /activity/sign/index.html），但不是接口
-var isCdnHost = /qiniu|cdn|static|assets|img\d*|\.oss|oss-|alicdn/i.test(host);
+// 只认接口网关。mobile / qiniu / cdn 这些是 H5 页面和静态资源，
+// 它们的路径里也常带 Sign（如 /subpacks/Activity/SignEveryDay），重放必然失败。
+var isApiHost = /^(api\d*|miniapp|gateway)\.yaduo\.com$/i.test(host);
+
+// 页面路径兜底：H5 分包、静态目录
+var isPagePath = /^\/(hyd|subpacks|static|assets|web|h5)\//i.test(path);
 
 var isSignAction =
+  isApiHost &&
   isSignPath &&
   !QUERY_LIKE.test(path) &&
-  !isCdnHost &&
+  !isPagePath &&
   (method === 'POST' || method === 'GET');
 
 var list = readAccounts();
 var account = list[idx] || {};
 
-// 清掉之前误存的 CDN 静态资源（比如 qiniu 上的签到 H5），它们不是接口
-if (account.url && /qiniu|cdn|static|assets|img\d*|alicdn/i.test(account.url)) {
+// 清掉之前误存的页面 / CDN 地址（mobile、qiniu 等），只保留 API 网关的请求
+if (account.url && !/^https?:\/\/(api\d*|miniapp|gateway)\.yaduo\.com\//i.test(account.url)) {
   delete account.url;
   delete account.method;
   delete account.headers;
