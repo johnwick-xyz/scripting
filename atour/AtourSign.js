@@ -14,7 +14,7 @@
 
 var ACCOUNTS_KEY = 'atour_accounts';
 var RECENT_KEY = 'atour_recent';
-var SCRIPT_VER = 'v6'; // 通知里会带这个版本号，用来确认 Loon 有没有拉到新脚本
+var SCRIPT_VER = 'v7'; // 通知里会带这个版本号，用来确认 Loon 有没有拉到新脚本
 
 // 抓不到请求时，把最近经过亚朵域名的请求打出来，方便反查签到接口
 function recentLines(n) {
@@ -153,25 +153,45 @@ function cut(s, n) {
   return s.length > n ? s.slice(0, n) + '…' : s;
 }
 
-// iOS 的 NSURL 遇到孤立的 % 或裸空格会直接返回 nil，
-// Loon 拿不到 URL 就抛 Code 1 —— 请求根本没发出去，跟服务器无关。
-// 抓下来的 URL 里偶尔会有未编码的 % 或空格，这里补一次。
+// iOS 的 NSURL 遇到孤立的 % 、裸空格、中文、引号会直接解析失败，
+// Loon 拿不到合法 URL 就抛 LNHTTPClientDomain —— 请求根本没发出去。
+// 这里逐字符修：保留已有的合法 %XX，其余非法字符统一编码。
 function fixUrl(url) {
   var s = String(url || '');
-  s = s.replace(/%(?![0-9A-Fa-f]{2})/g, '%25');
-  s = s.replace(/ /g, '%20');
-  return s;
+  var out = '';
+  for (var i = 0; i < s.length; i++) {
+    var ch = s.charAt(i);
+    var code = s.charCodeAt(i);
+    if (ch === '%') {
+      out += /^[0-9A-Fa-f]{2}$/.test(s.substr(i + 1, 2)) ? '%' : '%25';
+      continue;
+    }
+    if (code > 127 || /[\s"'<>\\^`{|}]/.test(ch)) {
+      out += encodeURIComponent(ch);
+      continue;
+    }
+    out += ch;
+  }
+  return out;
 }
 
-// 错误对象压成一行短文本：LN/1 描述
+// 错误压成一行：LNHTTPClientDomain -1003 · 原因
+// Loon 会把内层 NSError 拼成字符串塞进 message，
+// 所以 domain / code 只能从字符串里抠，不能直接读属性。
 function shortErr(err) {
   if (!err) return '未知错误';
-  if (typeof err === 'string') return cut(err, 70);
-  var d = String(err.domain || '').replace(/ErrorDomain$/i, '');
-  var c = err.code;
-  var head = d ? d + (c !== undefined ? '/' + c : '') : (c !== undefined ? 'Code ' + c : '');
-  var desc = err.localizedDescription || err.message || '';
-  return cut(head + (desc ? ' ' + desc : ''), 70);
+  var raw = typeof err === 'string' ? err : describeErr(err);
+  var d = (/Domain=([A-Za-z0-9_.]+)/.exec(raw) || [])[1] || '';
+  var c = (/Code=(-?\d+)/.exec(raw) || [])[1];
+  var q = (/"([^"]{2,60})"/.exec(raw) || [])[1] || '';
+
+  var parts = [];
+  if (d || c !== undefined) {
+    parts.push((d || 'NSError') + (c !== undefined ? ' ' + c : ''));
+  }
+  if (q) parts.push(q);
+  if (!parts.length) parts.push(cut(raw, 70));
+  return parts.join(' · ');
 }
 
 // 抓包距今多久，用来看登录态是不是放太久了
@@ -205,6 +225,9 @@ function replay(acc, urlOverride) {
     var headers = {};
     var src = acc.headers || {};
     Object.keys(src).forEach(function (k) {
+      // HTTP/2 的伪头（:authority / :path / :method 等）不是合法请求头，
+      // 带进去会让 Loon 构造请求失败，直接跳过
+      if (!k || k.charAt(0) === ':') return;
       if (drop.indexOf(k.toLowerCase()) !== -1) return;
       var v = src[k];
       if (v === null || v === undefined) return;
