@@ -14,7 +14,7 @@
 
 var ACCOUNTS_KEY = 'atour_accounts';
 var RECENT_KEY = 'atour_recent';
-var SCRIPT_VER = 'v5'; // 通知里会带这个版本号，用来确认 Loon 有没有拉到新脚本
+var SCRIPT_VER = 'v6'; // 通知里会带这个版本号，用来确认 Loon 有没有拉到新脚本
 
 // 抓不到请求时，把最近经过亚朵域名的请求打出来，方便反查签到接口
 function recentLines(n) {
@@ -87,6 +87,10 @@ function volatileHeader(headers) {
 // 登录态失效的特征词，命中就提示重新抓包
 var AUTH_HINT = /(登录|登陆|未授权|鉴权|认证|过期|失效|重新授权|unauthor|forbidden|invalid.*token|token.*invalid)/i;
 
+// 签名校验失败的特征词。亚朵请求头带 at-client-sign，
+// 一旦服务端回这个，说明重放这条路在原理上就不成立
+var SIGN_HINT = /(签名|验签|sign\s*(check|invalid|error|fail)|invalid\s*sign|signature)/i;
+
 // 去掉一次性参数后的 URL，作为第二次尝试
 // 不少接口只是把 timestamp/sign 当"客户端信息"收着，并不真校验，
 // 去掉它们照样能签到；万一原样重放因为参数过期失败，这一手能救回来
@@ -149,17 +153,63 @@ function cut(s, n) {
   return s.length > n ? s.slice(0, n) + '…' : s;
 }
 
+// iOS 的 NSURL 遇到孤立的 % 或裸空格会直接返回 nil，
+// Loon 拿不到 URL 就抛 Code 1 —— 请求根本没发出去，跟服务器无关。
+// 抓下来的 URL 里偶尔会有未编码的 % 或空格，这里补一次。
+function fixUrl(url) {
+  var s = String(url || '');
+  s = s.replace(/%(?![0-9A-Fa-f]{2})/g, '%25');
+  s = s.replace(/ /g, '%20');
+  return s;
+}
+
+// 错误对象压成一行短文本：LN/1 描述
+function shortErr(err) {
+  if (!err) return '未知错误';
+  if (typeof err === 'string') return cut(err, 70);
+  var d = String(err.domain || '').replace(/ErrorDomain$/i, '');
+  var c = err.code;
+  var head = d ? d + (c !== undefined ? '/' + c : '') : (c !== undefined ? 'Code ' + c : '');
+  var desc = err.localizedDescription || err.message || '';
+  return cut(head + (desc ? ' ' + desc : ''), 70);
+}
+
+// 抓包距今多久，用来看登录态是不是放太久了
+function ageText(ts) {
+  if (!ts) return '';
+  var h = (Date.now() - ts) / 3600000;
+  if (h < 1) return '刚抓';
+  if (h < 24) return '已 ' + Math.round(h) + ' 小时';
+  return '已 ' + Math.round(h / 24) + ' 天';
+}
+
+// 方法 + 有没有 body + 抓包时间
+function metaLine(acc) {
+  var m = (acc.method || 'POST').toUpperCase();
+  var age = ageText(acc.ts);
+  return m + ' ' + (acc.body ? '有body' : '无body') +
+    ' · 抓包 ' + tsText(acc.ts) + (age ? '（' + age + '）' : '');
+}
+
 // 重放一个账号的请求，返回 { ok, msg, status, body, hint }
 function replay(acc, urlOverride) {
   return new Promise(function (resolve) {
-    var target = urlOverride || acc.url;
+    var target = fixUrl(urlOverride || acc.url);
     // 逐跳头 + 所有大小写的 cookie 都剔除，后面统一设一个
-    var drop = ['host', 'content-length', 'connection', 'accept-encoding', 'cookie'];
+    // transfer-encoding / content-encoding 也必须去掉：
+    // 抓到的 body 要么为空、要么已被 Loon 解压，留着这两个头服务端会解析失败
+    var drop = [
+      'host', 'content-length', 'connection', 'accept-encoding', 'cookie',
+      'transfer-encoding', 'content-encoding', 'expect', 'keep-alive', 'proxy-connection'
+    ];
     var headers = {};
     var src = acc.headers || {};
     Object.keys(src).forEach(function (k) {
       if (drop.indexOf(k.toLowerCase()) !== -1) return;
-      headers[k] = src[k];
+      var v = src[k];
+      if (v === null || v === undefined) return;
+      // 头值里夹了换行会让请求构造失败，压成单行
+      headers[k] = String(v).replace(/[\r\n]+/g, ' ').trim();
     });
 
     if (acc.cookie) headers['Cookie'] = acc.cookie;
@@ -181,9 +231,14 @@ function replay(acc, urlOverride) {
         var full = describeErr(err);
         // 通知会截断，完整信息打到 Loon 日志里
         console.log('[' + SCRIPT_VER + '] replay err | ' + target + ' | ' + full);
-        var codeM = /Code=(-?\d+)/.exec(full);
-        var brief = codeM ? ('Code ' + codeM[1]) : cut(full, 40);
-        resolve({ ok: false, msg: '请求失败 ' + brief, status: 0, body: '', hint: '' });
+        resolve({
+          ok: false,
+          msg: '发送失败',
+          status: 0,
+          body: '',
+          hint: '',
+          errShort: shortErr(err)
+        });
         return;
       }
 
@@ -241,7 +296,7 @@ function replay(acc, urlOverride) {
         msg: msg || ('HTTP ' + status),
         status: status,
         body: snippet,
-        hint: !ok && AUTH_HINT.test(flat) ? '登录态可能过期' : ''
+        hint: ok ? '' : (SIGN_HINT.test(flat) ? '签名校验失败，重放走不通' : (AUTH_HINT.test(flat) ? '登录态可能过期' : ''))
       });
     };
 
@@ -258,6 +313,14 @@ function replay(acc, urlOverride) {
 function failDetail(acc, r, altNote) {
   var lines = [];
 
+  // 网络层就失败了：请求没出去，别谈服务端返回，直接把 Loon 的错误摊出来
+  if (r.errShort) {
+    lines.push('没发出去: ' + r.errShort);
+    lines.push(metaLine(acc));
+    if (altNote) lines.push(altNote);
+    return lines.join('\n');
+  }
+
   if (r.body) lines.push('返回: ' + r.body);
   else lines.push(r.msg);
 
@@ -272,9 +335,7 @@ function failDetail(acc, r, altNote) {
     lines.push('一次性参数: 无');
   }
 
-  var meta = '抓包 ' + tsText(acc.ts) + (acc.body ? ' · 有body' : ' · 无body');
-  if (r.hint) meta = r.hint + ' · ' + meta;
-  lines.push(meta);
+  lines.push((r.hint ? r.hint + ' · ' : '') + metaLine(acc));
 
   if (altNote) lines.push(altNote);
 
@@ -316,7 +377,7 @@ function failDetail(acc, r, altNote) {
             if (r2.ok) {
               r = { ok: true, msg: r2.msg + '（去参数后成功）', status: r2.status, body: r2.body, hint: '' };
             } else {
-              altNote = '去参数重试: ' + cut(r2.body || r2.msg, 40);
+              altNote = '去参数重试: ' + cut(r2.body || r2.errShort || r2.msg, 40);
             }
           }
         }
