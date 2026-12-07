@@ -14,7 +14,7 @@
 
 var ACCOUNTS_KEY = 'atour_accounts';
 var RECENT_KEY = 'atour_recent';
-var SCRIPT_VER = 'v7'; // 通知里会带这个版本号，用来确认 Loon 有没有拉到新脚本
+var SCRIPT_VER = 'v8'; // 通知里会带这个版本号，用来确认 Loon 有没有拉到新脚本
 
 // 抓不到请求时，把最近经过亚朵域名的请求打出来，方便反查签到接口
 function recentLines(n) {
@@ -211,6 +211,38 @@ function metaLine(acc) {
     ' · 抓包 ' + tsText(acc.ts) + (age ? '（' + age + '）' : '');
 }
 
+// 给任意 Promise 套一个硬超时，保证脚本一定能在 Loon 掐掉之前发出通知
+function withTimeout(p, ms, fallback) {
+  return new Promise(function (resolve) {
+    var done = false;
+    var timer = setTimeout(function () {
+      if (done) return;
+      done = true;
+      resolve(fallback);
+    }, ms);
+    p.then(function (v) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(v);
+    });
+  });
+}
+
+// 连通性探针：只发一个最轻的 GET，看这个域名到底通不通
+function probe(url) {
+  return new Promise(function (resolve) {
+    try {
+      $httpClient.get({ url: url, timeout: 8 }, function (err, resp) {
+        if (err) resolve('不通 ' + shortErr(err));
+        else resolve('通 ' + ((resp && resp.status) || ''));
+      });
+    } catch (e) {
+      resolve('异常');
+    }
+  });
+}
+
 // 重放一个账号的请求，返回 { ok, msg, status, body, hint }
 function replay(acc, urlOverride) {
   return new Promise(function (resolve) {
@@ -246,7 +278,9 @@ function replay(acc, urlOverride) {
     }
 
     var method = (acc.method || 'POST').toUpperCase();
-    var opts = { url: target, headers: headers, timeout: 30 };
+    // 不传 timeout：Loon 各家版本对 timeout 的单位（秒 / 毫秒）理解不一致，
+    // 传 30 有可能被当成 30 毫秒直接掐断。超时保护交给外层的 withTimeout。
+    var opts = { url: target, headers: headers };
     if (method !== 'GET' && acc.body) opts.body = acc.body;
 
     var cb = function (err, resp, data) {
@@ -339,8 +373,8 @@ function failDetail(acc, r, altNote) {
   // 网络层就失败了：请求没出去，别谈服务端返回，直接把 Loon 的错误摊出来
   if (r.errShort) {
     lines.push('没发出去: ' + r.errShort);
+    if (r.probe) lines.push(r.probe);
     lines.push(metaLine(acc));
-    if (altNote) lines.push(altNote);
     return lines.join('\n');
   }
 
@@ -389,20 +423,32 @@ function failDetail(acc, r, altNote) {
         continue;
       }
       try {
-        var r = await replay(t.acc);
+        var r = await withTimeout(replay(t.acc), 25000, {
+          ok: false, msg: '发送失败', status: 0, body: '', hint: '', errShort: '整体超时 25 秒'
+        });
         var altNote = '';
 
         // 第一次失败：去掉 timestamp / sign 这类一次性参数再试一次
         if (!r.ok) {
           var altUrl = cleanUrl(t.acc.url);
           if (altUrl !== t.acc.url) {
-            var r2 = await replay(cloneAcc(t.acc, altUrl), altUrl);
+            var r2 = await withTimeout(replay(cloneAcc(t.acc, altUrl), altUrl), 25000, {
+              ok: false, msg: '发送失败', status: 0, body: '', hint: '', errShort: '整体超时 25 秒'
+            });
             if (r2.ok) {
               r = { ok: true, msg: r2.msg + '（去参数后成功）', status: r2.status, body: r2.body, hint: '' };
             } else {
               altNote = '去参数重试: ' + cut(r2.body || r2.errShort || r2.msg, 40);
             }
           }
+        }
+
+        // 连不出去时做一次对照：外网通不通 / 亚朵通不通
+        // 用来区分"Loon 整体出不去"和"只有这个域名出不去"
+        if (!r.ok && r.errShort) {
+          var pOut = await withTimeout(probe('https://www.baidu.com/'), 12000, '超时未响应');
+          var pYd = await withTimeout(probe('https://miniapp.yaduo.com/'), 12000, '超时未响应');
+          r.probe = '外网 ' + pOut + ' / 亚朵 ' + pYd;
         }
 
         results.push({
