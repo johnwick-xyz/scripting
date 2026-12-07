@@ -7,9 +7,14 @@
 //   - Cookie 用最新抓到的替换，剔除重复的 cookie 头
 //
 // 单个账号时，通知保持原样，不再套树形。
+//
+// v5 的重点是"把失败原因摊开"：
+//   失败通知里依次给出 服务器返回 / 一次性参数 / 抓包时间，
+//   用来判断到底是登录态过期、参数过期，还是压根缺 body。
 
 var ACCOUNTS_KEY = 'atour_accounts';
 var RECENT_KEY = 'atour_recent';
+var SCRIPT_VER = 'v5'; // 通知里会带这个版本号，用来确认 Loon 有没有拉到新脚本
 
 // 抓不到请求时，把最近经过亚朵域名的请求打出来，方便反查签到接口
 function recentLines(n) {
@@ -45,6 +50,68 @@ function describeErr(err) {
   return s.join(' ');
 }
 
+// 只取 query 的参数名，用来看请求带了哪些参数
+function queryKeys(url) {
+  var q = (url || '').split('?')[1];
+  if (!q) return '无参数';
+  return q.split('&').map(function (kv) {
+    return kv.split('=')[0];
+  }).join(',');
+}
+
+// 找出"一次性"的 query 参数：timestamp / nonce / sign 这类
+// 一旦命中，说明服务端大概率校验时效或签名，原样重放基本不可能成功
+function volatileQuery(url) {
+  var q = (url || '').split('?')[1];
+  if (!q) return [];
+  var hits = [];
+  q.split('&').forEach(function (kv) {
+    var k = (kv.split('=')[0] || '').toLowerCase();
+    if (/^(t|ts|_t|time|timestamp|nonce|sign|signature|reqid|requestid|traceid|sid)$/.test(k)) {
+      hits.push(k);
+    }
+  });
+  return hits;
+}
+
+// 找出"一次性"的请求头，逻辑同上
+function volatileHeader(headers) {
+  var hits = [];
+  Object.keys(headers || {}).forEach(function (k) {
+    var lk = k.toLowerCase();
+    if (/(sign|timestamp|nonce|^ts$|^t$|trace)/.test(lk)) hits.push(k);
+  });
+  return hits;
+}
+
+// 登录态失效的特征词，命中就提示重新抓包
+var AUTH_HINT = /(登录|登陆|未授权|鉴权|认证|过期|失效|重新授权|unauthor|forbidden|invalid.*token|token.*invalid)/i;
+
+// 去掉一次性参数后的 URL，作为第二次尝试
+// 不少接口只是把 timestamp/sign 当"客户端信息"收着，并不真校验，
+// 去掉它们照样能签到；万一原样重放因为参数过期失败，这一手能救回来
+function cleanUrl(url) {
+  var parts = String(url || '').split('?');
+  if (!parts[1]) return url;
+  var keep = parts[1].split('&').filter(function (kv) {
+    var k = (kv.split('=')[0] || '').toLowerCase();
+    return !/^(t|ts|_t|time|timestamp|nonce|sign|signature|reqid|requestid|traceid|sid)$/.test(k);
+  });
+  return parts[0] + (keep.length ? '?' + keep.join('&') : '');
+}
+
+function cloneAcc(acc, url) {
+  return {
+    url: url,
+    method: acc.method,
+    headers: acc.headers,
+    body: acc.body,
+    cookie: acc.cookie,
+    token: acc.token,
+    ts: acc.ts
+  };
+}
+
 function pickMsg(o) {
   if (!o || typeof o !== 'object') return '';
   var list = [o.msg, o.message, o.errmsg, o.errMsg, o.tips, o.desc];
@@ -69,9 +136,23 @@ function readAccounts() {
   }
 }
 
-// 重放一个账号的请求，返回 { ok, msg }
-function replay(acc) {
+// 抓包时间，显示成 12-07 09:20，方便判断登录态是不是放太久了
+function tsText(ts) {
+  if (!ts) return '未知';
+  var d = new Date(ts);
+  var p = function (n) { return n < 10 ? '0' + n : '' + n; };
+  return (d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+
+function cut(s, n) {
+  s = String(s || '').replace(/\s+/g, ' ').trim();
+  return s.length > n ? s.slice(0, n) + '…' : s;
+}
+
+// 重放一个账号的请求，返回 { ok, msg, status, body, hint }
+function replay(acc, urlOverride) {
   return new Promise(function (resolve) {
+    var target = urlOverride || acc.url;
     // 逐跳头 + 所有大小写的 cookie 都剔除，后面统一设一个
     var drop = ['host', 'content-length', 'connection', 'accept-encoding', 'cookie'];
     var headers = {};
@@ -92,17 +173,24 @@ function replay(acc) {
     }
 
     var method = (acc.method || 'POST').toUpperCase();
-    var opts = { url: acc.url, headers: headers, timeout: 30 };
+    var opts = { url: target, headers: headers, timeout: 30 };
     if (method !== 'GET' && acc.body) opts.body = acc.body;
 
     var cb = function (err, resp, data) {
       if (err) {
-        resolve({ ok: false, msg: '请求失败: ' + describeErr(err) });
+        var full = describeErr(err);
+        // 通知会截断，完整信息打到 Loon 日志里
+        console.log('[' + SCRIPT_VER + '] replay err | ' + target + ' | ' + full);
+        var codeM = /Code=(-?\d+)/.exec(full);
+        var brief = codeM ? ('Code ' + codeM[1]) : cut(full, 40);
+        resolve({ ok: false, msg: '请求失败 ' + brief, status: 0, body: '', hint: '' });
         return;
       }
 
       var status = resp && resp.status;
       var text = typeof data === 'string' ? data : '';
+      console.log('[' + SCRIPT_VER + '] replay resp | status=' + status + ' | ' + cut(text, 600));
+
       var parsed = null;
       try {
         parsed = JSON.parse(text);
@@ -110,9 +198,25 @@ function replay(acc) {
         parsed = null;
       }
 
+      var snippet = cut(text, 80);
+
+      // 非 JSON：空 body 的 200 当作成功，其余一律按失败暴露原文
       if (!parsed) {
-        if (status === 200) resolve({ ok: true, msg: 'HTTP 200' });
-        else resolve({ ok: false, msg: 'HTTP ' + status });
+        if (status === 200 && !text) {
+          resolve({ ok: true, msg: 'HTTP 200', status: status, body: '', hint: '' });
+          return;
+        }
+        if (status === 200 && /success|ok|已签到|重复/i.test(text)) {
+          resolve({ ok: true, msg: cut(text, 20), status: status, body: snippet, hint: '' });
+          return;
+        }
+        resolve({
+          ok: false,
+          msg: 'HTTP ' + status,
+          status: status,
+          body: snippet,
+          hint: AUTH_HINT.test(text) ? '登录态可能过期' : '返回不是 JSON'
+        });
         return;
       }
 
@@ -120,7 +224,7 @@ function replay(acc) {
       var msg = pickMsg(parsed);
 
       if (/已签到|already\s*(sign|check)|repeat|今日已/i.test(flat)) {
-        resolve({ ok: true, msg: msg || '今日已签到' });
+        resolve({ ok: true, msg: msg || '今日已签到', status: status, body: snippet, hint: '' });
         return;
       }
 
@@ -132,16 +236,49 @@ function replay(acc) {
         parsed.retCode === 0 || parsed.retcode === 0 ||
         parsed.errno === 0 || parsed.errCode === 0;
 
-      resolve({ ok: ok, msg: msg || ('HTTP ' + status) });
+      resolve({
+        ok: ok,
+        msg: msg || ('HTTP ' + status),
+        status: status,
+        body: snippet,
+        hint: !ok && AUTH_HINT.test(flat) ? '登录态可能过期' : ''
+      });
     };
 
     try {
       if (method === 'GET') $httpClient.get(opts, cb);
       else $httpClient.post(opts, cb);
     } catch (e) {
-      resolve({ ok: false, msg: '调用失败 ' + String(e).slice(0, 60) });
+      resolve({ ok: false, msg: '调用失败 ' + cut(e, 60), status: 0, body: '', hint: '' });
     }
   });
+}
+
+// 拼失败详情：服务器说了什么 → 有没有一次性参数 → 什么时候抓的
+function failDetail(acc, r, altNote) {
+  var lines = [];
+
+  if (r.body) lines.push('返回: ' + r.body);
+  else lines.push(r.msg);
+
+  var vq = volatileQuery(acc.url);
+  var vh = volatileHeader(acc.headers);
+  if (vq.length || vh.length) {
+    var parts = [];
+    if (vq.length) parts.push('参数[' + vq.join(',') + ']');
+    if (vh.length) parts.push('头[' + vh.join(',') + ']');
+    lines.push('⚠ 一次性: ' + parts.join(' '));
+  } else {
+    lines.push('一次性参数: 无');
+  }
+
+  var meta = '抓包 ' + tsText(acc.ts) + (acc.body ? ' · 有body' : ' · 无body');
+  if (r.hint) meta = r.hint + ' · ' + meta;
+  lines.push(meta);
+
+  if (altNote) lines.push(altNote);
+
+  return lines.join('\n');
 }
 
 (function main() {
@@ -169,9 +306,30 @@ function replay(acc) {
       }
       try {
         var r = await replay(t.acc);
-        results.push({ idx: t.idx, ok: r.ok, msg: r.msg, url: t.acc.url });
+        var altNote = '';
+
+        // 第一次失败：去掉 timestamp / sign 这类一次性参数再试一次
+        if (!r.ok) {
+          var altUrl = cleanUrl(t.acc.url);
+          if (altUrl !== t.acc.url) {
+            var r2 = await replay(cloneAcc(t.acc, altUrl), altUrl);
+            if (r2.ok) {
+              r = { ok: true, msg: r2.msg + '（去参数后成功）', status: r2.status, body: r2.body, hint: '' };
+            } else {
+              altNote = '去参数重试: ' + cut(r2.body || r2.msg, 40);
+            }
+          }
+        }
+
+        results.push({
+          idx: t.idx,
+          ok: r.ok,
+          msg: r.msg,
+          url: t.acc.url,
+          detail: r.ok ? '' : failDetail(t.acc, r, altNote)
+        });
       } catch (e) {
-        results.push({ idx: t.idx, ok: false, msg: String(e).slice(0, 80), url: t.acc.url });
+        results.push({ idx: t.idx, ok: false, msg: cut(e, 80), url: t.acc.url, detail: '' });
       }
     }
 
@@ -187,16 +345,15 @@ function replay(acc) {
 
     if (results.length === 1) {
       var one = results[0];
-      var detail = one.msg;
-      if (!one.ok && one.url) {
-        var shortUrl = one.url.length > 90 ? one.url.slice(0, 90) + '…' : one.url;
-        detail = shortUrl + '\n' + detail;
+      if (one.ok) {
+        $notification.post('亚朵签到成功', '账号 ' + one.idx + ' · ' + SCRIPT_VER, one.msg);
+      } else {
+        $notification.post(
+          '亚朵签到失败',
+          '账号 ' + one.idx + ' · ' + SCRIPT_VER,
+          one.detail || one.msg
+        );
       }
-      $notification.post(
-        one.ok ? '亚朵签到成功' : '亚朵签到失败',
-        '账号 ' + one.idx,
-        detail
-      );
       $done();
       return;
     }
@@ -209,7 +366,7 @@ function replay(acc) {
 
     $notification.post(
       '亚朵签到',
-      '共 ' + results.length + ' 个账号，成功 ' + okCount + '，失败 ' + (results.length - okCount),
+      '共 ' + results.length + ' 个账号，成功 ' + okCount + '，失败 ' + (results.length - okCount) + ' · ' + SCRIPT_VER,
       lines.join('\n')
     );
     $done();

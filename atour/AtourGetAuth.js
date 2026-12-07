@@ -137,16 +137,25 @@ Object.keys(headers).forEach(function (k) {
 if (cookie) account.cookie = cookie;
 if (token) account.token = token;
 
+var urlChanged = false;
+
 // 2. 签到请求：POST 优先；没有 POST 时用 GET 兜底（有些签到是 GET 带参）
 if (isSignAction) {
   var keepPost = account.method === 'POST';
   if (method === 'POST' || !account.url || !keepPost) {
+    var nb = safeBody($request.body);
+    var sameUrl = account.url === url;
     account.url = url;
     account.method = method;
     account.headers = headers;
-    account.body = safeBody($request.body);
+    // body 只在真的抓到内容时才覆盖。
+    // 同一个签到请求可能被两条规则各跑一次，其中"抓凭证"那条不缓冲 body，
+    // 无条件覆盖会把刚存好的 body 清成空字符串，重放就变成"空 body POST"。
+    if (nb) account.body = nb;
+    else if (!sameUrl) account.body = '';
     account.ts = Date.now();
     account.host = host;
+    urlChanged = !sameUrl;
   }
 }
 
@@ -156,7 +165,7 @@ if (before !== stable(account)) {
 
   if (ok === false) {
     $notification.post('亚朵抓取失败', '写入本地存储失败', '账号 ' + idx);
-  } else if (isSignAction) {
+  } else if (urlChanged) {
     $notification.post('亚朵签到请求已记录', '账号 ' + idx + ' · ' + method + ' ' + path, '');
   } else if (cookie || token) {
     $notification.post('亚朵凭证已更新', '账号 ' + idx, '');
