@@ -14,9 +14,32 @@
 
 var ACCOUNTS_KEY = 'atour_accounts';
 var RECENT_KEY = 'atour_recent';
-var SCRIPT_VER = 'v8'; // 通知里会带这个版本号，用来确认 Loon 有没有拉到新脚本
+var SCRIPT_VER = 'v9'; // 通知里会带这个版本号，用来确认 Loon 有没有拉到新脚本
 
 // 抓不到请求时，把最近经过亚朵域名的请求打出来，方便反查签到接口
+// 把最近经过接口网关的路径去重列出来。
+// 用途：确认 signIn/signIn 到底是不是签到接口 ——
+// signIn 这个词"登录"和"签到"都可能是，如果 App 实际调的是别的路径，
+// 这一行能直接看出来。
+function recentPaths(n) {
+  try {
+    var arr = JSON.parse($persistentStore.read(RECENT_KEY) || '[]');
+    if (!Array.isArray(arr) || !arr.length) return '';
+    var seen = {};
+    var out = [];
+    arr.forEach(function (r) {
+      if (!/^(api\d*|miniapp|gateway)\.yaduo\.com$/i.test(r.h)) return;
+      if (!r.p || seen[r.p]) return;
+      seen[r.p] = 1;
+      out.push(r.p);
+    });
+    if (!out.length) return '';
+    return cut(out.slice(-n).join(' '), 64);
+  } catch (e) {
+    return '';
+  }
+}
+
 function recentLines(n) {
   try {
     var arr = JSON.parse($persistentStore.read(RECENT_KEY) || '[]');
@@ -118,10 +141,11 @@ function cloneAcc(acc, url) {
 
 function pickMsg(o) {
   if (!o || typeof o !== 'object') return '';
-  var list = [o.msg, o.message, o.errmsg, o.errMsg, o.tips, o.desc];
+  // retmsg 是亚朵的字段名，别漏
+  var list = [o.retmsg, o.retMsg, o.msg, o.message, o.errmsg, o.errMsg, o.tips, o.desc, o.retInfo];
   var d = o.data;
   if (d && typeof d === 'object') {
-    list = list.concat([d.msg, d.message, d.errmsg, d.errMsg, d.tips]);
+    list = list.concat([d.retmsg, d.retMsg, d.msg, d.message, d.errmsg, d.errMsg, d.tips]);
   }
   for (var i = 0; i < list.length; i++) {
     if (list[i] && typeof list[i] === 'string') return list[i];
@@ -146,6 +170,75 @@ function tsText(ts) {
   var d = new Date(ts);
   var p = function (n) { return n < 10 ? '0' + n : '' + n; };
   return (d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+
+// 换一个新的 traceid。
+// 很多接口按 traceid 做幂等去重，原样重放会被当成重复请求挡掉，
+// 但参数又必须存在，所以只能换值、不能删。
+function newId() {
+  var s = '';
+  for (var i = 0; i < 32; i++) s += '0123456789abcdef'.charAt(Math.floor(Math.random() * 16));
+  return s;
+}
+
+function refreshTrace(url) {
+  var parts = String(url || '').split('?');
+  if (!parts[1]) return url;
+  var changed = false;
+  var q = parts[1].split('&').map(function (kv) {
+    var k = kv.split('=')[0] || '';
+    if (!/^(traceid|traceId|requestId|reqId|nonce)$/i.test(k)) return kv;
+    changed = true;
+    return k + '=' + newId();
+  });
+  return changed ? parts[0] + '?' + q.join('&') : url;
+}
+
+// 从签名类请求头里找时间戳。
+// 如果签名里嵌了抓包那一刻的时间，说明它是按时间算的一次性签名，
+// 隔一天再重放必然失效 —— 这比等明天再试一次快得多。
+function signStamp(acc) {
+  var h = acc.headers || {};
+  var hit = null;
+  Object.keys(h).forEach(function (k) {
+    if (hit || !/sign/i.test(k)) return;
+    var m = String(h[k]).match(/\d{10,13}/g);
+    if (!m) return;
+    for (var i = 0; i < m.length; i++) {
+      var n = parseInt(m[i], 10);
+      if (m[i].length === 10) n = n * 1000;
+      // 只有和抓包时间对得上（1 小时内）才算真时间戳，
+      // 否则可能只是哈希里碰巧出现的数字串
+      if (acc.ts && Math.abs(n - acc.ts) < 3600 * 1000) {
+        hit = m[i];
+        break;
+      }
+    }
+  });
+  return hit ? ('签名含时间戳 ' + hit + '，隔天必然失效') : '';
+}
+
+// 服务端返回压成一行，别让一整串 JSON 占满通知：
+// {"result":null,"retcode":1000,"retmsg":"服务正忙"} → retcode 1000 · 服务正忙
+function formatBody(text) {
+  if (!text) return '';
+  var o = null;
+  try {
+    o = JSON.parse(text);
+  } catch (e) {
+    o = null;
+  }
+  if (!o || typeof o !== 'object') return cut(text, 70);
+
+  var code;
+  if (o.retcode !== undefined) code = o.retcode;
+  else if (o.code !== undefined) code = o.code;
+  else if (o.errno !== undefined) code = o.errno;
+
+  var msg = pickMsg(o);
+  var head = code !== undefined ? 'retcode ' + code : '';
+  var s = head + (msg ? (head ? ' · ' : '') + msg : '');
+  return cut(s || JSON.stringify(o), 70);
 }
 
 function cut(s, n) {
@@ -310,7 +403,7 @@ function replay(acc, urlOverride) {
         parsed = null;
       }
 
-      var snippet = cut(text, 80);
+      var snippet = formatBody(text);
 
       // 非 JSON：空 body 的 200 当作成功，其余一律按失败暴露原文
       if (!parsed) {
@@ -392,7 +485,13 @@ function failDetail(acc, r, altNote) {
     lines.push('一次性参数: 无');
   }
 
+  var stamp = signStamp(acc);
+  if (stamp) lines.push('⏱ ' + stamp);
+
   lines.push((r.hint ? r.hint + ' · ' : '') + metaLine(acc));
+
+  var rp = recentPaths(6);
+  if (rp) lines.push('近期接口: ' + rp);
 
   if (altNote) lines.push(altNote);
 
@@ -423,25 +522,38 @@ function failDetail(acc, r, altNote) {
         continue;
       }
       try {
-        var r = await withTimeout(replay(t.acc), 25000, {
-          ok: false, msg: '发送失败', status: 0, body: '', hint: '', errShort: '整体超时 25 秒'
-        });
-        var altNote = '';
+        // 依次尝试：原样 → 换新 traceid → 去掉一次性参数
+        var plans = [{ url: t.acc.url, tag: '' }];
+        var u2 = refreshTrace(t.acc.url);
+        if (u2 !== t.acc.url) plans.push({ url: u2, tag: '换新traceid' });
+        var u3 = cleanUrl(t.acc.url);
+        if (u3 !== t.acc.url && u3 !== u2) plans.push({ url: u3, tag: '去一次性参数' });
 
-        // 第一次失败：去掉 timestamp / sign 这类一次性参数再试一次
-        if (!r.ok) {
-          var altUrl = cleanUrl(t.acc.url);
-          if (altUrl !== t.acc.url) {
-            var r2 = await withTimeout(replay(cloneAcc(t.acc, altUrl), altUrl), 25000, {
-              ok: false, msg: '发送失败', status: 0, body: '', hint: '', errShort: '整体超时 25 秒'
-            });
-            if (r2.ok) {
-              r = { ok: true, msg: r2.msg + '（去参数后成功）', status: r2.status, body: r2.body, hint: '' };
-            } else {
-              altNote = '去参数重试: ' + cut(r2.body || r2.errShort || r2.msg, 40);
-            }
+        var r = null;
+        var notes = [];
+        var bodies = [];
+
+        for (var pi = 0; pi < plans.length; pi++) {
+          var plan = plans[pi];
+          var one = await withTimeout(replay(cloneAcc(t.acc, plan.url), plan.url), 25000, {
+            ok: false, msg: '发送失败', status: 0, body: '', hint: '', errShort: '整体超时 25 秒'
+          });
+
+          if (one.ok) {
+            if (pi > 0) one.msg = one.msg + '（' + plan.tag + '后成功）';
+            r = one;
+            break;
           }
+
+          r = one;
+          var b = one.body || one.errShort || one.msg;
+          bodies.push(b);
+          if (pi > 0) notes.push(plan.tag + ': ' + cut(b, 26));
         }
+
+        // 几次尝试返回的内容一模一样，就不必多占一行
+        var same = bodies.length > 1 && bodies.every(function (x) { return x === bodies[0]; });
+        var altNote = same ? '' : notes.join(' / ');
 
         // 连不出去时做一次对照：外网通不通 / 亚朵通不通
         // 用来区分"Loon 整体出不去"和"只有这个域名出不去"
