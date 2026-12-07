@@ -14,7 +14,7 @@
 
 var ACCOUNTS_KEY = 'atour_accounts';
 var RECENT_KEY = 'atour_recent';
-var SCRIPT_VER = 'v9'; // 通知里会带这个版本号，用来确认 Loon 有没有拉到新脚本
+var SCRIPT_VER = 'v10'; // 通知里会带这个版本号，用来确认 Loon 有没有拉到新脚本
 
 // 抓不到请求时，把最近经过亚朵域名的请求打出来，方便反查签到接口
 // 把最近经过接口网关的路径去重列出来。
@@ -127,6 +127,20 @@ function cleanUrl(url) {
   return parts[0] + (keep.length ? '?' + keep.join('&') : '');
 }
 
+// 去掉所有签名类请求头再试一次。
+// 有些接口把签名当"可选的客户端信息"，缺失时会降级成只校验 token；
+// 如果服务端强制要求签名，这一步也会失败，但成本只有一次请求。
+function stripSignHeaders(acc, url) {
+  var c = cloneAcc(acc, url);
+  var h = {};
+  Object.keys(acc.headers || {}).forEach(function (k) {
+    if (/sign/i.test(k)) return;
+    h[k] = acc.headers[k];
+  });
+  c.headers = h;
+  return c;
+}
+
 function cloneAcc(acc, url) {
   return {
     url: url,
@@ -192,6 +206,25 @@ function refreshTrace(url) {
     return k + '=' + newId();
   });
   return changed ? parts[0] + '?' + q.join('&') : url;
+}
+
+// 只报告签名头的"形状"，不打印具体值：
+// md5 / sha256 / base64 / 普通文本，以及里面有没有时间戳。
+// 判断签名性质用这个就够了，不需要把凭证写进日志。
+function signProbe(acc) {
+  var h = acc.headers || {};
+  var out = [];
+  Object.keys(h).forEach(function (k) {
+    if (!/sign/i.test(k)) return;
+    var v = String(h[k] || '');
+    var kind = /^[0-9a-f]{32}$/i.test(v) ? 'md5'
+      : /^[0-9a-f]{64}$/i.test(v) ? 'sha256'
+      : /^[A-Za-z0-9+/=]{20,}$/.test(v) ? 'base64'
+      : 'text';
+    var ts = (v.match(/\d{10,13}/g) || []).join(',');
+    out.push(k + ' len=' + v.length + ' ' + kind + (ts ? ' ts=' + ts : ''));
+  });
+  return out.join(' | ') || '无签名头';
 }
 
 // 从签名类请求头里找时间戳。
@@ -522,12 +555,15 @@ function failDetail(acc, r, altNote) {
         continue;
       }
       try {
-        // 依次尝试：原样 → 换新 traceid → 去掉一次性参数
-        var plans = [{ url: t.acc.url, tag: '' }];
+        console.log('[' + SCRIPT_VER + '] sign probe | ' + signProbe(t.acc));
+
+        // 依次尝试：原样 → 换新 traceid → 去一次性参数 → 去签名头
+        var plans = [{ url: t.acc.url, tag: '', strip: false }];
         var u2 = refreshTrace(t.acc.url);
-        if (u2 !== t.acc.url) plans.push({ url: u2, tag: '换新traceid' });
+        if (u2 !== t.acc.url) plans.push({ url: u2, tag: '换新traceid', strip: false });
         var u3 = cleanUrl(t.acc.url);
-        if (u3 !== t.acc.url && u3 !== u2) plans.push({ url: u3, tag: '去一次性参数' });
+        if (u3 !== t.acc.url && u3 !== u2) plans.push({ url: u3, tag: '去一次性参数', strip: false });
+        plans.push({ url: t.acc.url, tag: '去签名头', strip: true });
 
         var r = null;
         var notes = [];
@@ -535,8 +571,9 @@ function failDetail(acc, r, altNote) {
 
         for (var pi = 0; pi < plans.length; pi++) {
           var plan = plans[pi];
-          var one = await withTimeout(replay(cloneAcc(t.acc, plan.url), plan.url), 25000, {
-            ok: false, msg: '发送失败', status: 0, body: '', hint: '', errShort: '整体超时 25 秒'
+          var acc2 = plan.strip ? stripSignHeaders(t.acc, plan.url) : cloneAcc(t.acc, plan.url);
+          var one = await withTimeout(replay(acc2, plan.url), 12000, {
+            ok: false, msg: '发送失败', status: 0, body: '', hint: '', errShort: '整体超时 12 秒'
           });
 
           if (one.ok) {
@@ -548,7 +585,10 @@ function failDetail(acc, r, altNote) {
           r = one;
           var b = one.body || one.errShort || one.msg;
           bodies.push(b);
-          if (pi > 0) notes.push(plan.tag + ': ' + cut(b, 26));
+          if (pi > 0) notes.push(plan.tag + ': ' + cut(b, 22));
+
+          // 网络层就失败了，换参数重试没有意义，直接停，省时间
+          if (one.errShort) break;
         }
 
         // 几次尝试返回的内容一模一样，就不必多占一行
