@@ -14,7 +14,7 @@
 
 var ACCOUNTS_KEY = 'atour_accounts';
 var RECENT_KEY = 'atour_recent';
-var SCRIPT_VER = 'v10'; // 通知里会带这个版本号，用来确认 Loon 有没有拉到新脚本
+var SCRIPT_VER = 'v11'; // 通知里会带这个版本号，用来确认 Loon 有没有拉到新脚本
 
 // 抓不到请求时，把最近经过亚朵域名的请求打出来，方便反查签到接口
 // 把最近经过接口网关的路径去重列出来。
@@ -370,7 +370,7 @@ function probe(url) {
 }
 
 // 重放一个账号的请求，返回 { ok, msg, status, body, hint }
-function replay(acc, urlOverride) {
+function replay(acc, urlOverride, keepRawCookie) {
   return new Promise(function (resolve) {
     var target = fixUrl(urlOverride || acc.url);
     // 逐跳头 + 所有大小写的 cookie 都剔除，后面统一设一个
@@ -380,6 +380,10 @@ function replay(acc, urlOverride) {
       'host', 'content-length', 'connection', 'accept-encoding', 'cookie',
       'transfer-encoding', 'content-encoding', 'expect', 'keep-alive', 'proxy-connection'
     ];
+    // keepRawCookie：保留抓包时的原始 Cookie，不换成最新的。
+    // 签名可能是按"当时那个会话"算的，换 Cookie 反而会让签名对不上。
+    if (keepRawCookie) drop = drop.filter(function (x) { return x !== 'cookie'; });
+
     var headers = {};
     var src = acc.headers || {};
     Object.keys(src).forEach(function (k) {
@@ -393,7 +397,7 @@ function replay(acc, urlOverride) {
       headers[k] = String(v).replace(/[\r\n]+/g, ' ').trim();
     });
 
-    if (acc.cookie) headers['Cookie'] = acc.cookie;
+    if (!keepRawCookie && acc.cookie) headers['Cookie'] = acc.cookie;
 
     if (acc.token) {
       var hasAuth = false;
@@ -557,13 +561,23 @@ function failDetail(acc, r, altNote) {
       try {
         console.log('[' + SCRIPT_VER + '] sign probe | ' + signProbe(t.acc));
 
-        // 依次尝试：原样 → 换新 traceid → 去一次性参数 → 去签名头
-        var plans = [{ url: t.acc.url, tag: '', strip: false }];
+        // 依次尝试：原样 → 原始Cookie → 换新 traceid → 去一次性参数 → 去签名头
+        var plans = [{ url: t.acc.url, tag: '', strip: false, raw: false }];
+
+        // 签名很可能是按"当时那个会话"算的，Cookie 换成最新的反而对不上，
+        // 所以第二步就把原始 Cookie 原封不动发一次
+        var hasRawCookie = Object.keys(t.acc.headers || {}).some(function (k) {
+          return k.toLowerCase() === 'cookie';
+        });
+        if (hasRawCookie) {
+          plans.push({ url: t.acc.url, tag: '原始Cookie', strip: false, raw: true });
+        }
+
         var u2 = refreshTrace(t.acc.url);
-        if (u2 !== t.acc.url) plans.push({ url: u2, tag: '换新traceid', strip: false });
+        if (u2 !== t.acc.url) plans.push({ url: u2, tag: '换新traceid', strip: false, raw: false });
         var u3 = cleanUrl(t.acc.url);
-        if (u3 !== t.acc.url && u3 !== u2) plans.push({ url: u3, tag: '去一次性参数', strip: false });
-        plans.push({ url: t.acc.url, tag: '去签名头', strip: true });
+        if (u3 !== t.acc.url && u3 !== u2) plans.push({ url: u3, tag: '去一次性参数', strip: false, raw: false });
+        plans.push({ url: t.acc.url, tag: '去签名头', strip: true, raw: false });
 
         var r = null;
         var notes = [];
@@ -572,7 +586,7 @@ function failDetail(acc, r, altNote) {
         for (var pi = 0; pi < plans.length; pi++) {
           var plan = plans[pi];
           var acc2 = plan.strip ? stripSignHeaders(t.acc, plan.url) : cloneAcc(t.acc, plan.url);
-          var one = await withTimeout(replay(acc2, plan.url), 12000, {
+          var one = await withTimeout(replay(acc2, plan.url, plan.raw), 12000, {
             ok: false, msg: '发送失败', status: 0, body: '', hint: '', errShort: '整体超时 12 秒'
           });
 
