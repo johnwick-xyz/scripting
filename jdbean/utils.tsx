@@ -220,8 +220,39 @@ export function cookieInfo(raw: string): string {
   const parts = [size]
   // 报出 pt_key 的实际长度：用户对着 Loon 里那串看一眼就知道有没有少
   if (keyVal) parts.push(`pt_key ${keyVal.length} 字符`)
+  // pt_pin 就是账号名。把它摆出来，用户能立刻确认「这串到底是不是我的号」——
+  // 抓错账号 / 抓到别人分享的那串，是「换了新 Cookie 还是 1001」的常见原因。
+  if (pinVal) parts.push(`pt_pin=${pinVal}`)
   if (flags.length) parts.push(flags.join('、'))
   return parts.join('，')
+}
+
+// 请求头自检：找一个会原样回显请求头的服务，看我们塞进去的 Cookie 有没有真的发出去。
+//
+// 为什么需要：iOS 的 URLSession 在 httpShouldSetCookies 为真时，会用 cookie 存储里的
+// Cookie **覆盖**手动设置的 Cookie 头（京东那边一旦回过 Set-Cookie，存储里就有了东西）。
+// 这要是真的，那我们传什么 Cookie 都没用，京东永远回 not login——
+// 这种情况必须先排除，否则再怎么重抓都是白费劲。
+export async function echoHeader(ck: string, timeoutMs = 6000): Promise<string> {
+  const urls = ['https://httpbin.org/get', 'https://postman-echo.com/get']
+  for (const u of urls) {
+    try {
+      const res = await fetchWithTimeout(
+        u,
+        { method: 'GET', headers: { Cookie: ck, 'X-Probe': 'jdbean' } },
+        timeoutMs,
+      )
+      const text = await res.text()
+      const j = JSON.parse(text)
+      const raw = JSON.stringify((j && (j.headers || j)) || {})
+      const m = raw.match(/"cookie"\s*:\s*"([^"]*)"/i)
+      if (m) return `已送达（对方收到 ${m[1].length} 字符，我们发的是 ${ck.length} 字符）`
+      return `没送达：对方回显的请求头里没有 Cookie（${raw.slice(0, 60)}）`
+    } catch (e) {
+      // 这个服务连不上就试下一个
+    }
+  }
+  return '测不了（回显服务连不上，不影响其它结论）'
 }
 
 // 本地能拿到的 Cookie（都不走网络，小组件里最快）：
@@ -384,6 +415,41 @@ const ALT_URL = 'https://wq.jd.com/user/info/QueryJDUserInfo?sceneval=2&g_login_
 const DETAIL_API = 'https://api.m.jd.com/client.action?functionId=getJingBeanBalanceDetail'
 const DETAIL_H5 = 'https://bean.m.jd.com/beanDetail/detail.json'
 
+// ---- 请求头变体 ----
+//
+// 2026-12-09 用户自检里出现了一个我之前没解释通的现象：me-api 回 retcode=1001，
+// wq.jd.com 回 HTTP403，**两个接口同时不正常**。而京东对 UA / Referer / Origin
+// 是敏感的——同一个 pt_key，主流脚本用 `jdapp;iPhone;...` + `Referer: h5.m.jd.com`
+// 能过，用 Safari UA + `Origin: home.m.jd.com` 就可能被 WAF 挡掉（403）或被判未登录。
+//
+// 也就是说：**403 完全可能只是「我们的请求头被挡了」，跟 Cookie 死没死无关**。
+// 所以每个接口都准备几套头，全试一遍再下结论，别再拿 403 当证据。
+const UA_H5 =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148'
+const UA_APP =
+  'jdapp;iPhone;10.1.2;15.0;network/wifi;Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148;supportJDSHWK/1'
+const UA_PC =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+
+function headerSets(cookie: string, referer: string, origin?: string): { label: string; headers: any }[] {
+  const base: any = {
+    Accept: 'application/json, text/plain, */*',
+    'Accept-Language': 'zh-CN,zh;q=0.9',
+  }
+  if (cookie) base.Cookie = cookie
+  return [
+    {
+      label: 'H5头',
+      headers: { ...base, 'User-Agent': UA_H5, Referer: referer, ...(origin ? { Origin: origin } : {}) },
+    },
+    // 京东 App 自己的 UA：很多接口只认这个，Safari UA 会被判成爬虫
+    { label: 'App头', headers: { ...base, 'User-Agent': UA_APP, Referer: 'https://h5.m.jd.com/' } },
+    { label: 'PC头', headers: { ...base, 'User-Agent': UA_PC, Referer: referer } },
+    // 最后试一次「什么多余头都不带」：有些 WAF 恰恰是因为多余的 Origin/Referer 才拦的
+    { label: '裸头', headers: { 'User-Agent': UA_H5, Accept: base.Accept, ...(cookie ? { Cookie: cookie } : {}) } },
+  ]
+}
+
 // 请求「用户信息」类接口并解析 JSON，失败不抛、只带回原因，方便换下一个接口再试。
 async function loadInfo(url: string, headers: any, ms: number): Promise<{ j: any; err?: string }> {
   const res = await fetchWithTimeout(url, { method: 'GET', headers }, ms)
@@ -396,6 +462,106 @@ async function loadInfo(url: string, headers: any, ms: number): Promise<{ j: any
     // 只留状态码和 <title>，不然小组件底行和 App 状态栏全被它占满。
     const title = (text.match(/<title>([^<]*)<\/title>/i) || [])[1] || ''
     return { j: null, err: `打不开（HTTP${res.status}${title ? ' ' + title.trim() : ''}）` }
+  }
+}
+
+// 用几套请求头依次试同一个接口。
+//   ok       = 拿到 retcode=0 且带 assetInfo（真能取到京豆数）
+//   accepted = 至少有一套头被认了（retcode=0），哪怕没给资产
+//   j        = 最有参考价值的那次响应（优先 accepted 的）
+//   err      = 每一套头各自的失败原因，拼起来——「H5头 打不开（HTTP403）/ App头 retcode=1001」
+//   summary  = err 的压缩版：所有头都明确拒且 retcode 一致时压成一句，
+//              混着 403/超时才逐条列。错误信息是要给用户看的，不能刷屏。
+//   used     = 成功/被认时是哪一套头，说明「换头就好了」
+async function tryInfo(
+  url: string,
+  cookie: string,
+  ms: number,
+  referer: string,
+  origin?: string,
+  maxSets = 4,
+  variantMs = 3000,
+): Promise<{
+  j: any
+  ok: boolean
+  accepted: boolean
+  err: string
+  summary: string
+  used: string
+  notes: string[]
+  // 每一套头都是「请求本身挂了」（超时/断网），不是服务器给了答复。
+  // 这时候不能说「Cookie 不行」——网络都没通，压根没问到人。
+  netFail: boolean
+}> {
+  const all = headerSets(cookie, referer, origin)
+  const sets = all.slice(0, Math.max(1, maxSets))
+  const notes: string[] = []
+  const rejectRcs: string[] = []
+  let fallback: any = null
+  let fallbackLabel = ''
+  let threw = 0
+  const started = Date.now()
+  // 换头重试的总预算：第一套用完整超时，后面每套给 variantMs。
+  // 真实被拒（1001/403）都是几百毫秒就回来，四套头加起来也就一两秒；
+  // 只有网络本身慢才会吃满——所以再设一道总闸，别把小组件的 25 秒全耗在这儿。
+  const budget = ms + variantMs * (sets.length - 1)
+  for (let i = 0; i < sets.length; i++) {
+    const set = sets[i]
+    if (i > 0 && Date.now() - started + 800 > budget) break
+    const t = i === 0 ? ms : Math.min(ms, variantMs)
+    let r: { j: any; err?: string }
+    try {
+      r = await loadInfo(url, set.headers, t)
+    } catch (e) {
+      threw++
+      notes.push(`${set.label} 请求失败`)
+      continue
+    }
+    if (!r.j) {
+      notes.push(`${set.label} ${r.err}`)
+      continue
+    }
+    const j = r.j
+    const accepted = String(j && j.retcode) === '0'
+    const asset = (j && j.data && j.data.assetInfo) || (j && j.assetInfo) || null
+    if (accepted && asset) {
+      return { j, ok: true, accepted: true, err: '', summary: '', used: set.label, notes, netFail: false }
+    }
+    if (accepted) {
+      // 认了但没给京豆数：这套头是对的，值得记下来，但继续试后面几套看能不能拿到数
+      if (!fallback || String(fallback.retcode) !== '0') {
+        fallback = j
+        fallbackLabel = set.label
+      }
+      notes.push(`${set.label} retcode=0 但没给京豆数`)
+      continue
+    }
+    if (!fallback) {
+      fallback = j
+      fallbackLabel = set.label
+    }
+    const rcText = `retcode=${j && j.retcode == null ? '无' : j.retcode}${j && j.msg ? ' ' + j.msg : ''}`
+    rejectRcs.push(rcText)
+    notes.push(`${set.label} ${rcText}`)
+  }
+  const accepted = !!(fallback && String(fallback.retcode) === '0')
+  // 所有头都明确拒、且拒的理由完全一样 → 压成一句（带「几套头一致」让人放心）；
+  // 混着 403 / 超时 / retcode 不一致 → 逐条列出来，这种才是真需要人看的。
+  let summary = notes.join(' / ')
+  if (rejectRcs.length === sets.length && new Set(rejectRcs).size === 1) {
+    summary = `${rejectRcs[0]}（${sets.length} 套请求头一致）`
+  }
+  // 试过的每一套头都是「请求本身挂了」→ 这是断网/超时，不是服务器不认 Cookie
+  const netFail = threw > 0 && threw === notes.length
+  return {
+    j: fallback,
+    ok: false,
+    accepted,
+    err: notes.join(' / '),
+    summary,
+    used: fallbackLabel,
+    notes,
+    netFail,
   }
 }
 
@@ -469,11 +635,22 @@ async function fetchDetailPage(
 
 export async function fetchBean(
   cookie: string,
-  opts?: { infoTimeoutMs?: number; pageTimeoutMs?: number; maxPages?: number; tryAlt?: boolean },
+  opts?: {
+    infoTimeoutMs?: number
+    pageTimeoutMs?: number
+    maxPages?: number
+    tryAlt?: boolean
+    // 换几套请求头试（默认 4：H5/App/PC/裸）。小组件时间紧，可以传小一点。
+    maxHeaderSets?: number
+    // 换头重试时每套头的超时（默认 3000）
+    variantMs?: number
+  },
 ): Promise<BeanResult> {
   const infoTimeoutMs = (opts && opts.infoTimeoutMs) || 8000
   const pageTimeoutMs = (opts && opts.pageTimeoutMs) || 5000
   const maxPages = (opts && opts.maxPages) || 8
+  const maxHeaderSets = (opts && opts.maxHeaderSets) || 4
+  const variantMs = (opts && opts.variantMs) || 3000
   // 默认允许换备用接口；fetchBeanAuto 会把它设成「整轮只试一次」，
   // 免得 4 个候选 Cookie 各多打一个接口、把小组件的时间预算吃光。
   const tryAlt = !opts || opts.tryAlt !== false
@@ -485,19 +662,17 @@ export async function fetchBean(
   cookie = normalizeCookie(cookie)
   if (!cookie) throw new Error('还没拿到 Cookie：打开 App 填一次，或者用 Loon 抓一次。')
 
-  // 只带 UA + Cookie 时，京东偶尔会回 retcode=0 但 data 里没有 assetInfo
-  // （看起来像「Cookie 没更新成功」，其实是请求头不像 App/网页端）。
-  // 把 App/H5 都会带的几个头补齐，成本为零。
-  const headers: any = {
-    'User-Agent':
-      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
-    Accept: 'application/json, text/plain, */*',
-    'Accept-Language': 'zh-CN,zh;q=0.9',
-    Referer: 'https://home.m.jd.com/',
-    Origin: 'https://home.m.jd.com',
-    Cookie: cookie,
-  }
-  const first = await loadInfo(INFO_URL, headers, infoTimeoutMs)
+  // 以前这里只发一套「Safari UA + Origin: home.m.jd.com」的头，被 WAF 挡了也不知道。
+  // 现在几套头轮试：哪套能过就用哪套，错误信息里写清每套各自的结果。
+  const first = await tryInfo(
+    INFO_URL,
+    cookie,
+    infoTimeoutMs,
+    'https://home.m.jd.com/',
+    'https://home.m.jd.com',
+    maxHeaderSets,
+    variantMs,
+  )
   let info = first.j
   let altNote = ''
   const okInfo = (x: any) => !!(x && String(x.retcode) === '0' && x.data && x.data.assetInfo)
@@ -507,8 +682,16 @@ export async function fetchBean(
   // 注意「拿不到」分两种：明确拒（retcode 非 0）才能当证据；
   // 403 / 非 JSON 是**这个接口用不了**，不能拿来证明 Cookie 失效。
   if (!okInfo(info) && tryAlt) {
-    const alt = await loadInfo(ALT_URL, headers, infoTimeoutMs)
-    if (alt.j && String(alt.j.retcode) === '0' && (alt.j.assetInfo || (alt.j.data && alt.j.data.assetInfo))) {
+    const alt = await tryInfo(
+      ALT_URL,
+      cookie,
+      infoTimeoutMs,
+      'https://wq.jd.com/',
+      undefined,
+      Math.min(maxHeaderSets, 3),
+      variantMs,
+    )
+    if (alt.ok) {
       info = {
         retcode: '0',
         data: {
@@ -516,21 +699,33 @@ export async function fetchBean(
           userInfo: { baseInfo: alt.j.baseInfo || {} },
         },
       }
-      altNote = '（me-api 不认这串，改用 wq.jd.com 拿到的）'
-    } else if (alt.err) {
-      altNote = `；wq.jd.com ${alt.err}，没法对照`
+      altNote = `（me-api 不认这串，改用 wq.jd.com + ${alt.used} 拿到的）`
+    } else if (alt.accepted) {
+      altNote = '；wq.jd.com 认这串但没给京豆数'
+    } else if (alt.j) {
+      const rc = alt.j.retcode == null ? '无' : alt.j.retcode
+      altNote = `；wq.jd.com 也拒（retcode=${rc}${alt.j.msg ? ' ' + alt.j.msg : ''}）`
     } else {
-      altNote = `；wq.jd.com 也拒（retcode=${alt.j && alt.j.retcode == null ? '无' : alt.j.retcode}）`
+      // 一套头都没拿到 JSON（403 之类）：这是「接口用不了」，不是 Cookie 失效的证据
+      altNote = `；wq.jd.com ${alt.summary}，没法对照`
     }
   }
 
   if (!okInfo(info)) {
-    if (first.err) throw new Error(first.err + altNote)
-    const rc = info && info.retcode
+    // 断网/超时不能算成「Cookie 不行」：网络没通，压根没问到人。
+    // fetchBeanAuto 靠 isCookieExpired() 决定要不要换下一串候选——
+    // 把超时误报成被拒，会让它白试一整轮，还把真因（网络）藏起来。
+    if (first.netFail && !(info && String(info.retcode) === '0')) {
+      throw new Error('请求超时：京东接口连不上（' + first.summary + '）')
+    }
+    // 摘要优先：四套头都被同一个 retcode 拒 → 一句话说完；
+    // 混着 403/超时 → 逐条列。旧代码在这里把整页 HTML 都塞进错误里，刷屏又没信息量。
+    const meNote = first.accepted
+      ? `me-api 认这串但没给京豆数（${first.summary}）`
+      : `me-api ${first.summary}`
     throw new Error(
       '京豆总数拉取失败：' +
-        `me-api retcode=${rc == null ? '无' : rc}` +
-        (info && info.msg ? ' ' + info.msg : '') +
+        meNote +
         altNote +
         '。注意：京豆接口必须登录才能拉，和价格那个不一样，价格不用 Cookie 也能拉。',
     )
@@ -631,6 +826,9 @@ export async function fetchBeanAuto(opts?: {
   boxjsMs?: number
   pageTimeoutMs?: number
   preferBoxJs?: boolean
+  infoTimeoutMs?: number
+  maxHeaderSets?: number
+  variantMs?: number
   // App 输入框里刚粘贴的 Cookie：优先级最高。
   // 以前这里只读「共享域 / preference / BoxJs」，输入框里的值要等
   // 800ms 防抖写盘之后才算数——粘完立刻点“刷新京豆”就会拿旧 Cookie 去请求，
@@ -639,6 +837,9 @@ export async function fetchBeanAuto(opts?: {
 }): Promise<BeanAutoResult> {
   const boxjsMs = (opts && opts.boxjsMs) || 2000
   const pageTimeoutMs = (opts && opts.pageTimeoutMs) || 5000
+  const infoTimeoutMs = (opts && opts.infoTimeoutMs) || 8000
+  const maxHeaderSets = (opts && opts.maxHeaderSets) || 4
+  const variantMs = (opts && opts.variantMs) || 3000
   const preferBoxJs = !!(opts && opts.preferBoxJs)
   const extra = normalizeCookie(String((opts && opts.extraCookie) || ''))
 
@@ -678,7 +879,7 @@ export async function fetchBeanAuto(opts?: {
     try {
       const useAlt = !altTried
       altTried = true
-      const bean = await fetchBean(cookie, { pageTimeoutMs, tryAlt: useAlt })
+      const bean = await fetchBean(cookie, { pageTimeoutMs, tryAlt: useAlt, infoTimeoutMs, maxHeaderSets, variantMs })
       const out: BeanAutoResult = { bean, cookie, refreshed: !isLocal }
       if (!bean.detailError) {
         if (!isLocal) saveSharedCookie(cookie)
@@ -787,37 +988,32 @@ type ProbeResult = {
   body?: any
   note?: string
   status?: number
+  // 成功/被认时是靠哪一套请求头通的（H5头 / App头 / PC头 / 裸头）
+  used?: string
+  // 每一套头都是请求本身挂了（超时/断网）——这时候不该去讨论 Cookie
+  netFail?: boolean
 }
 
-async function probeEndpoint(url: string, ck: string, timeoutMs: number): Promise<ProbeResult> {
-  const headers: any = {
-    'User-Agent':
-      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
-    Accept: 'application/json, text/plain, */*',
-    'Accept-Language': 'zh-CN,zh;q=0.9',
-    Referer: 'https://home.m.jd.com/',
-    Origin: 'https://home.m.jd.com',
+// 把 tryInfo 的结果翻译成探测结论。
+// 关键点：**403 / 非 JSON / 空响应一律算「没法判断」**，不能当 Cookie 失效的证据。
+function toProbe(r: {
+  j: any
+  ok: boolean
+  accepted: boolean
+  err: string
+  summary: string
+  used: string
+  netFail: boolean
+}): ProbeResult {
+  if (r.ok) {
+    const j = r.j
+    const asset = (j && j.data && j.data.assetInfo) || (j && j.assetInfo) || {}
+    return { ok: true, accepted: true, rc: '0', body: asset, used: r.used }
   }
-  if (ck) headers.Cookie = ck
-  const res = await fetchWithTimeout(url, { method: 'GET', headers }, timeoutMs)
-  const text = await res.text()
-  if (!text || !text.trim()) return { ok: false, note: `空响应（HTTP${res.status}）`, status: res.status }
-  let j: any = null
-  try {
-    j = JSON.parse(text)
-  } catch (e) {
-    // 403 Forbidden 之类的 HTML 页面就是从这儿进来的
-    const title = (text.match(/<title>([^<]*)<\/title>/i) || [])[1] || ''
-    return {
-      ok: false,
-      note: `打不开（HTTP${res.status}${title ? ' ' + title.trim() : ''}）`,
-      status: res.status,
-    }
-  }
-  const accepted = String(j && j.retcode) === '0'
-  const asset = (j && j.data && j.data.assetInfo) || (j && j.assetInfo) || null
-  if (accepted) return { ok: !!asset, accepted: true, rc: j.retcode, body: asset || {}, msg: j && j.msg, status: res.status }
-  return { ok: false, accepted: false, rc: j && j.retcode, msg: j && j.msg, status: res.status }
+  if (r.accepted) return { ok: false, accepted: true, rc: '0', body: {}, used: r.used }
+  if (r.j) return { ok: false, accepted: false, rc: r.j.retcode, msg: r.j.msg, note: r.summary }
+  // 一套头都没拿到 JSON：403 之类。这是「没法判断」，note 里带每套头各自的原因
+  return { ok: false, note: r.summary, netFail: r.netFail }
 }
 
 export async function probeCookie(cookie: string, timeoutMs = 8000): Promise<string> {
@@ -831,15 +1027,18 @@ export async function probeCookie(cookie: string, timeoutMs = 8000): Promise<str
   }
   const tag = raw.length === ck.length ? `${ck.length} 字符` : info
   try {
-    const r = await probeEndpoint(INFO_URL, ck, timeoutMs)
-    if (r.note) return `me-api ${r.note}，没法判断（${tag}）`
-    if (r.ok) return `正常（京豆 ${r.body.beanNum}，${tag}）`
+    // 每处来源都试 3 套头（H5/App/PC），哪套能过就用哪套
+    const r = toProbe(await tryInfo(INFO_URL, ck, timeoutMs, 'https://home.m.jd.com/', 'https://home.m.jd.com', 3))
+    // 断网/超时：连服务器都没问到，别把后面那一堆「基准请求」「备用接口」也跑一遍
+    // （全是白等），直接说网络不通。
+    if (r.netFail) return `请求失败：京东接口连不上（${tag}）`
+    if (r.ok) return `正常（京豆 ${r.body.beanNum}，${tag}${r.used && r.used !== 'H5头' ? `，靠${r.used}才通` : ''}）`
     if (r.accepted) return `登录正常，但接口没给京豆数（${tag}）`
 
     // 整串被判 not login：拿精简版再试一次，能过就说明是串里有多余/重复字段
     const slim = slimCookie(ck)
     if (slim && slim !== ck) {
-      const r2 = await probeEndpoint(INFO_URL, slim, timeoutMs)
+      const r2 = toProbe(await tryInfo(INFO_URL, slim, timeoutMs, 'https://home.m.jd.com/', 'https://home.m.jd.com', 3))
       if (r2.ok) return `正常（京豆 ${r2.body.beanNum}，${tag}，但只认精简版：整串里有干扰字段）`
     }
 
@@ -847,12 +1046,14 @@ export async function probeCookie(cookie: string, timeoutMs = 8000): Promise<str
     // 还得证明接口本身是正常的——所以再发一次**不带 Cookie** 的请求当基准：
     //   基准也回 1001 → 接口正常，问题在这串 pt_key，可以放心说「要重新抓」；
     //   基准回别的 → 接口本身状态不对，不能怪 Cookie，结论待定。
-    const base = await probeEndpoint(INFO_URL, '', timeoutMs)
-    const alt = await probeEndpoint(ALT_URL, ck, timeoutMs)
+    const base = toProbe(await tryInfo(INFO_URL, '', timeoutMs, 'https://home.m.jd.com/', 'https://home.m.jd.com', 1))
+    const alt = toProbe(await tryInfo(ALT_URL, ck, timeoutMs, 'https://wq.jd.com/', undefined, 3))
 
-    const parts: string[] = [`me-api 被拒：retcode=${r.rc == null ? '无' : r.rc}${r.msg ? ' ' + r.msg : ''}（${tag}）`]
+    const parts: string[] = []
+    if (r.rc == null) parts.push(`me-api 三套头都没通：${r.note}（${tag}）`)
+    else parts.push(`me-api 被拒：retcode=${r.rc}${r.msg ? ' ' + r.msg : ''}（${tag}）`)
 
-    if (base.note) {
+    if (base.rc == null) {
       parts.push(`基准请求（不带 Cookie）${base.note} → 接口状态不明，结论待定，先别急着重抓`)
     } else if (!base.ok && String(base.rc) === String(r.rc)) {
       parts.push(`基准请求（不带 Cookie）也回 retcode=${base.rc} → 接口本身正常，是这串 pt_key 不被接受，需要重新抓`)
@@ -863,8 +1064,8 @@ export async function probeCookie(cookie: string, timeoutMs = 8000): Promise<str
     }
 
     if (alt.accepted) parts.push('wq.jd.com 认这串 → Cookie 还有效，是查京豆这个接口不认')
-    else if (alt.note) parts.push(`wq.jd.com ${alt.note}，没法用它对照`)
-    else parts.push(`wq.jd.com 也拒（retcode=${alt.rc == null ? '无' : alt.rc}）`)
+    else if (alt.rc == null) parts.push(`wq.jd.com 三套头都没通（${alt.note}），没法用它对照`)
+    else parts.push(`wq.jd.com 也拒（retcode=${alt.rc}）`)
 
     return parts.join('；')
   } catch (e) {

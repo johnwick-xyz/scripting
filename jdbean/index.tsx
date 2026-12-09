@@ -29,6 +29,7 @@ import {
   cookieSig,
   normalizeCookie,
   cookieInfo,
+  echoHeader,
   type DayBean,
 } from './utils'
 
@@ -332,6 +333,42 @@ function App() {
     // 本地存储到底能不能写——「共享域：没有」+「小组件读到 0 字符」时，
     // 十有八九是这里出了问题，以前被 try/catch 吞掉了。
     rows.push(...storageReport())
+
+    // 请求头自检：手动塞进 headers 的 Cookie 到底有没有真的发出去。
+    // iOS 的 URLSession 在 httpShouldSetCookies 为真时会用 cookie 存储里的值
+    // **覆盖**手动设置的 Cookie 头——要真是这样，那传什么 Cookie 都没用，
+    // 再怎么重抓都是 1001。这一行就是用来排除（或坐实）它的。
+    const probeCk = normalizeCookie(input || stored || fromBoxJs)
+    if (probeCk) {
+      rows.push('请求头自检：' + (await echoHeader(probeCk)))
+    }
+
+    // 截图 4 里最关键的一条线索：App 顶部还显示着「你就是韭菜吖 6609 京豆」，
+    // 说明**以前确实成功过**，请求头这条路是通的，问题只在这串 Cookie 上。
+    // 把上次成功用的指纹和现在这串摆在一起比，才知道「是不是换过一串新的」。
+    try {
+      let cached: any = null
+      try {
+        cached = Storage.get('jdbean_cache', { shared: true })
+      } catch (e) {}
+      if (!cached && FileManager.existsSync(cachePath)) {
+        try {
+          cached = JSON.parse(FileManager.readAsStringSync(cachePath) || '{}')
+        } catch (e) {}
+      }
+      if (cached && cached.updatedAt) {
+        rows.push(`上次成功：${cached.nickname || '（无昵称）'} ${cached.total} 京豆，${cached.updatedAt}`)
+        if (cached.cookieSig && probeCk) {
+          rows.push(
+            `上次成功用的 pt_key 和现在这串：${
+              cached.cookieSig === cookieSig(probeCk) ? '是同一个（要么没换过，要么已经过期了）' : '不是同一个'
+            }`,
+          )
+        }
+      } else {
+        rows.push('上次成功：没有记录（这串 Cookie 从来没成功拉到过）')
+      }
+    } catch (e) {}
     // 小组件是另一个进程，App 里检查通过不代表它也能读到——
     // 这里把小组件上一次运行时自己记的「读到多少字符」摆出来对照。
     try {

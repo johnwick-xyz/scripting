@@ -544,8 +544,17 @@ function shouldFetch(
     try {
       // fetchBeanAuto 内部会处理「本地 Cookie 过期 → 换 BoxJs 新抓的再试 →
       // 成功写回共享域」，所以重新抓到 Cookie 之后，这里第一次就能拿到数据。
+      //
+      // 请求头变体给 3 套、每套 2.5 秒：真实被拒（1001/403）几百毫秒就回来，
+      // 三套头加起来也就一两秒；只有网络慢才会吃满，那时宁可少试一套也不能整体超时。
       const r = await withTimeout(
-        fetchBeanAuto({ boxjsMs: 2000, pageTimeoutMs: 5000 }),
+        fetchBeanAuto({
+          boxjsMs: 2000,
+          pageTimeoutMs: 5000,
+          infoTimeoutMs: 6000,
+          maxHeaderSets: 3,
+          variantMs: 2500,
+        }),
         FETCH_BUDGET_MS,
       )
       usedCookie = r.cookie || ''
