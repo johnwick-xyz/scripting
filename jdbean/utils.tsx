@@ -388,11 +388,14 @@ const DETAIL_H5 = 'https://bean.m.jd.com/beanDetail/detail.json'
 async function loadInfo(url: string, headers: any, ms: number): Promise<{ j: any; err?: string }> {
   const res = await fetchWithTimeout(url, { method: 'GET', headers }, ms)
   const text = await res.text()
-  if (!text || !text.trim()) return { j: null, err: '用户信息接口返回了空内容' }
+  if (!text || !text.trim()) return { j: null, err: `空响应（HTTP${res.status}）` }
   try {
     return { j: JSON.parse(text) }
   } catch (e) {
-    return { j: null, err: '用户信息接口返回的不是 JSON：' + text.slice(0, 80) }
+    // 403 Forbidden 之类的 HTML 页面从这儿进来。别把整页 HTML 塞进错误信息里，
+    // 只留状态码和 <title>，不然小组件底行和 App 状态栏全被它占满。
+    const title = (text.match(/<title>([^<]*)<\/title>/i) || [])[1] || ''
+    return { j: null, err: `打不开（HTTP${res.status}${title ? ' ' + title.trim() : ''}）` }
   }
 }
 
@@ -501,18 +504,23 @@ export async function fetchBean(
 
   // me-api 不认这串时，拿 wq.jd.com 那个老接口再问一次：能拿到就照用（兜底），
   // 拿不到就把两个接口的结论一起写进错误信息，别让用户继续猜。
+  // 注意「拿不到」分两种：明确拒（retcode 非 0）才能当证据；
+  // 403 / 非 JSON 是**这个接口用不了**，不能拿来证明 Cookie 失效。
   if (!okInfo(info) && tryAlt) {
     const alt = await loadInfo(ALT_URL, headers, infoTimeoutMs)
-    if (alt.j && String(alt.j.retcode) === '0' && alt.j.assetInfo && alt.j.assetInfo.beanNum != null) {
+    if (alt.j && String(alt.j.retcode) === '0' && (alt.j.assetInfo || (alt.j.data && alt.j.data.assetInfo))) {
       info = {
         retcode: '0',
-        data: { assetInfo: alt.j.assetInfo, userInfo: { baseInfo: alt.j.baseInfo || {} } },
+        data: {
+          assetInfo: alt.j.assetInfo || alt.j.data.assetInfo,
+          userInfo: { baseInfo: alt.j.baseInfo || {} },
+        },
       }
       altNote = '（me-api 不认这串，改用 wq.jd.com 拿到的）'
     } else if (alt.err) {
-      altNote = '；wq.jd.com ' + alt.err.replace('用户信息接口', '')
+      altNote = `；wq.jd.com ${alt.err}，没法对照`
     } else {
-      altNote = `；wq.jd.com 回 retcode=${alt.j && alt.j.retcode == null ? '无' : alt.j.retcode}`
+      altNote = `；wq.jd.com 也拒（retcode=${alt.j && alt.j.retcode == null ? '无' : alt.j.retcode}）`
     }
   }
 
@@ -524,7 +532,7 @@ export async function fetchBean(
         `me-api retcode=${rc == null ? '无' : rc}` +
         (info && info.msg ? ' ' + info.msg : '') +
         altNote +
-        '，Cookie 可能过期了（两个接口都不认这串）。注意：京豆接口必须登录才能拉，和价格那个不一样，价格不用 Cookie 也能拉。',
+        '。注意：京豆接口必须登录才能拉，和价格那个不一样，价格不用 Cookie 也能拉。',
     )
   }
   const total = Number(info.data.assetInfo.beanNum) || 0
@@ -759,69 +767,57 @@ export async function fetchBeanAuto(opts?: {
 // 服务器回 retcode=1001，看起来像「Cookie 过期」，其实洗一下就好。
 // 洗完还是 1001，就再拿精简版（只留 pt_key/pt_pin）试一次——
 // 那是「一串里两个不同 pt_key」的典型症状。
-// 精简版也被拒，最后换 wq.jd.com 那个老接口对照一次：它认，说明是 me-api 的问题；
-// 它也不认，才敢下「这串真的失效了」的结论。
-function probeOnce(ck: string, timeoutMs: number): Promise<{ ok: boolean; rc?: any; msg?: string; body?: any; note?: string }> {
-  return fetchWithTimeout(
-    INFO_URL,
-    {
-      method: 'GET',
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
-        Cookie: ck,
-      },
-    },
-    timeoutMs,
-  ).then(async (res: any) => {
-    const text = await res.text()
-    let j: any = null
-    try {
-      j = text && text.trim() ? JSON.parse(text) : null
-    } catch (e) {
-      return { ok: false, note: `返回的不是 JSON（HTTP${res.status}）` }
-    }
-    if (j && j.retcode === '0' && j.data && j.data.assetInfo) {
-      return { ok: true, body: j.data.assetInfo }
-    }
-    return { ok: false, rc: j && j.retcode, msg: j && j.msg }
-  })
+//
+// 精简版也被拒时，下结论之前必须先证明**接口本身没问题**，否则会把
+// 「接口抽风 / 被 403 挡住」误判成「Cookie 失效」，让用户白抓一遍 Cookie。
+// 所以再发一次不带 Cookie 的基准请求：它也回同样的 retcode，才说明接口正常、锅在 pt_key。
+// 打一个登录态接口并解析。只做「解析 + 归类」，不下结论。
+//   accepted = 服务器认这串（retcode 0）。**retcode 0 就是认**，哪怕它没给京豆数；
+//              以前我把「没给 assetInfo」和「被拒」混在一起，会把 retcode=0 说成「也拒」。
+//   ok       = accepted 且带了资产信息（只有这种才拿得到京豆数）
+//   rc       = 服务器明确不认（retcode 非 0）
+//   note     = **没法判断**：403、非 JSON、空响应——这类回答既不能证明 Cookie 有效，
+//              也不能证明它失效。以前我把它当「被拒」用，结果把「备用接口被 403 挡住」
+//              说成了「两个接口都不认，这串确实失效了」，是错的。
+type ProbeResult = {
+  ok: boolean
+  accepted?: boolean
+  rc?: any
+  msg?: string
+  body?: any
+  note?: string
+  status?: number
 }
 
-// 换 wq.jd.com 那个老登录态接口问一次：只回答「这串还算不算登录」，
-// 拿不到京豆数也没关系，能把「Cookie 死了」和「me-api 不认了」分开就够了。
-async function probeAlt(ck: string, timeoutMs: number): Promise<string> {
-  try {
-    const res = await fetchWithTimeout(
-      ALT_URL,
-      {
-        method: 'GET',
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
-          Accept: 'application/json, text/plain, */*',
-          Referer: 'https://home.m.jd.com/',
-          Cookie: ck,
-        },
-      },
-      timeoutMs,
-    )
-    const text = await res.text()
-    let j: any = null
-    try {
-      j = text && text.trim() ? JSON.parse(text) : null
-    } catch (e) {
-      return `没认出返回内容（HTTP${res.status}）`
-    }
-    const rc = j && j.retcode
-    if (String(rc) === '0') {
-      const nick = (j.baseInfo && j.baseInfo.nickname) || ''
-      return nick ? `正常（昵称 ${nick}）` : '正常（没给昵称）'
-    }
-    return `也拒（retcode=${rc == null ? '无' : rc}）`
-  } catch (e) {
-    return '请求失败'
+async function probeEndpoint(url: string, ck: string, timeoutMs: number): Promise<ProbeResult> {
+  const headers: any = {
+    'User-Agent':
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
+    Accept: 'application/json, text/plain, */*',
+    'Accept-Language': 'zh-CN,zh;q=0.9',
+    Referer: 'https://home.m.jd.com/',
+    Origin: 'https://home.m.jd.com',
   }
+  if (ck) headers.Cookie = ck
+  const res = await fetchWithTimeout(url, { method: 'GET', headers }, timeoutMs)
+  const text = await res.text()
+  if (!text || !text.trim()) return { ok: false, note: `空响应（HTTP${res.status}）`, status: res.status }
+  let j: any = null
+  try {
+    j = JSON.parse(text)
+  } catch (e) {
+    // 403 Forbidden 之类的 HTML 页面就是从这儿进来的
+    const title = (text.match(/<title>([^<]*)<\/title>/i) || [])[1] || ''
+    return {
+      ok: false,
+      note: `打不开（HTTP${res.status}${title ? ' ' + title.trim() : ''}）`,
+      status: res.status,
+    }
+  }
+  const accepted = String(j && j.retcode) === '0'
+  const asset = (j && j.data && j.data.assetInfo) || (j && j.assetInfo) || null
+  if (accepted) return { ok: !!asset, accepted: true, rc: j.retcode, body: asset || {}, msg: j && j.msg, status: res.status }
+  return { ok: false, accepted: false, rc: j && j.retcode, msg: j && j.msg, status: res.status }
 }
 
 export async function probeCookie(cookie: string, timeoutMs = 8000): Promise<string> {
@@ -835,23 +831,42 @@ export async function probeCookie(cookie: string, timeoutMs = 8000): Promise<str
   }
   const tag = raw.length === ck.length ? `${ck.length} 字符` : info
   try {
-    let r = await probeOnce(ck, timeoutMs)
-    if (r.note) return `${r.note}（${tag}）`
+    const r = await probeEndpoint(INFO_URL, ck, timeoutMs)
+    if (r.note) return `me-api ${r.note}，没法判断（${tag}）`
     if (r.ok) return `正常（京豆 ${r.body.beanNum}，${tag}）`
+    if (r.accepted) return `登录正常，但接口没给京豆数（${tag}）`
 
     // 整串被判 not login：拿精简版再试一次，能过就说明是串里有多余/重复字段
     const slim = slimCookie(ck)
     if (slim && slim !== ck) {
-      const r2 = await probeOnce(slim, timeoutMs)
+      const r2 = await probeEndpoint(INFO_URL, slim, timeoutMs)
       if (r2.ok) return `正常（京豆 ${r2.body.beanNum}，${tag}，但只认精简版：整串里有干扰字段）`
     }
-    // 连精简版都被拒，就换个登录态接口对照一次，把「Cookie 死了」和
-    // 「这个接口不认了」分开——这两种情况要用户做的事完全不一样。
-    const alt = await probeAlt(ck, timeoutMs)
-    const verdict = /^正常/.test(alt)
-      ? `；但 wq.jd.com ${alt} → Cookie 还有效，是这个查京豆的接口不认，先别重抓`
-      : `；wq.jd.com ${alt} → 两个接口都不认，这串确实失效了，需要重新抓`
-    return `被拒：retcode=${r.rc == null ? '无' : r.rc}${r.msg ? ' ' + r.msg : ''}（${tag}）${verdict}`
+
+    // 到了这里只知道「me-api 不认这串」。要下「Cookie 失效」的结论，
+    // 还得证明接口本身是正常的——所以再发一次**不带 Cookie** 的请求当基准：
+    //   基准也回 1001 → 接口正常，问题在这串 pt_key，可以放心说「要重新抓」；
+    //   基准回别的 → 接口本身状态不对，不能怪 Cookie，结论待定。
+    const base = await probeEndpoint(INFO_URL, '', timeoutMs)
+    const alt = await probeEndpoint(ALT_URL, ck, timeoutMs)
+
+    const parts: string[] = [`me-api 被拒：retcode=${r.rc == null ? '无' : r.rc}${r.msg ? ' ' + r.msg : ''}（${tag}）`]
+
+    if (base.note) {
+      parts.push(`基准请求（不带 Cookie）${base.note} → 接口状态不明，结论待定，先别急着重抓`)
+    } else if (!base.ok && String(base.rc) === String(r.rc)) {
+      parts.push(`基准请求（不带 Cookie）也回 retcode=${base.rc} → 接口本身正常，是这串 pt_key 不被接受，需要重新抓`)
+    } else if (base.ok) {
+      parts.push('基准请求（不带 Cookie）居然也登录成功 → 接口行为异常，结论待定，先别急着重抓')
+    } else {
+      parts.push(`基准请求（不带 Cookie）回 retcode=${base.rc} → 接口行为和带 Cookie 时不一致，结论待定`)
+    }
+
+    if (alt.accepted) parts.push('wq.jd.com 认这串 → Cookie 还有效，是查京豆这个接口不认')
+    else if (alt.note) parts.push(`wq.jd.com ${alt.note}，没法用它对照`)
+    else parts.push(`wq.jd.com 也拒（retcode=${alt.rc == null ? '无' : alt.rc}）`)
+
+    return parts.join('；')
   } catch (e) {
     return '请求失败：' + String(e).slice(0, 50) + `（${tag}）`
   }

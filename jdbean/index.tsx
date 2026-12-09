@@ -40,6 +40,85 @@ const avatarPath = Path.join(root, 'avatar.jpg')
 // 上次真正写盘的设置内容，用来避免每敲一个字就 reloadAll 一次。
 let lastSavedPref = ''
 
+// ---- 本地存储：写要看得见失败 ----
+//
+// 2026-12-09 用户截图里「共享域：没有」「小组件读到 Cookie 0 字符」，
+// 说明 App 存进去的 Cookie 小组件压根没读到。但以前写盘全是
+// `try { 共享域 + preference.json } catch {}` 一把包住：只要其中一步抛错
+// （比如建目录失败），**两处都写不进去，而且没有任何提示**——
+// 表现就是「我明明填了 Cookie，小组件还是读不到」，只能靠猜。
+// 现在两处各写各的，谁失败谁报错，错误留到自检里显示。
+
+let lastWriteError = ''
+// 输入框里的值是从哪来的：共享域 / preference.json / 手动粘贴
+let cookieOrigin = '手动粘贴'
+
+function ensureDir(p: string) {
+  // Scripting 的 createDirectorySync 第二参数是「是否建中间目录」，有的版本签名不同，
+  // 两种都试一遍，别因为一个签名问题把整次保存废掉
+  try {
+    if (!FileManager.existsSync(p)) FileManager.createDirectorySync(p, true)
+  } catch (e) {}
+  try {
+    if (!FileManager.existsSync(p)) FileManager.createDirectorySync(p)
+  } catch (e) {}
+}
+
+// 写本地 Cookie：共享域和 preference.json 互相独立，返回空串 = 全成功
+function saveCookieLocal(ck: string, slotsText: string): string {
+  let err = ''
+  try {
+    Storage.set('jd_cookie', ck, { shared: true })
+  } catch (e) {
+    err += '共享域写入失败：' + String(e).slice(0, 60) + '；'
+  }
+  try {
+    ensureDir(root)
+    FileManager.writeAsStringSync(prefPath, JSON.stringify({ cookie: ck, slots: slotsText }))
+  } catch (e) {
+    err += 'preference.json 写入失败：' + String(e).slice(0, 60) + '；'
+  }
+  return err
+}
+
+// 本地存储体检：共享域能不能写、能不能读回来；preference.json 在不在、有没有 Cookie。
+// 「能写」和「写成功」是两回事——只有真写进去再读回来，才说明小组件那边读得到。
+function storageReport(): string[] {
+  const rows: string[] = []
+  const probe = 'probe-' + Date.now()
+  try {
+    Storage.set('jdbean_storage_probe', probe, { shared: true })
+    const back: any = Storage.get('jdbean_storage_probe', { shared: true })
+    try {
+      Storage.remove('jdbean_storage_probe', { shared: true })
+    } catch (e) {}
+    rows.push(
+      back === probe
+        ? '共享域读写：正常（写进去读得回来）'
+        : `共享域读写：异常（写进去读出来是 ${JSON.stringify(back)}）`,
+    )
+  } catch (e) {
+    rows.push('共享域读写：失败 ' + String(e).slice(0, 60))
+  }
+  try {
+    if (!FileManager.existsSync(prefPath)) {
+      rows.push('preference.json：不存在（App 一次都没存成功过）')
+    } else {
+      const raw = FileManager.readAsStringSync(prefPath) || ''
+      let pref: any = null
+      try {
+        pref = JSON.parse(raw)
+      } catch (e) {}
+      const ck = pref && pref.cookie ? String(pref.cookie) : ''
+      rows.push(`preference.json：可读，${ck ? `有 Cookie ${ck.length} 字符` : '里面没有 Cookie'}`)
+    }
+  } catch (e) {
+    rows.push('preference.json：读取失败 ' + String(e).slice(0, 60))
+  }
+  if (lastWriteError) rows.push('上次保存出错：' + lastWriteError)
+  return rows
+}
+
 // 更新时间点是用户在 App 里填的（默认 9:00、15:00、21:00），
 // 存在共享域 'jd_refresh_slots'，两个京东小组件共用。
 function nextSlot(now: Date, slots: number[]): Date {
@@ -174,10 +253,20 @@ function App() {
         // 换了就立刻重试，不用等下一个更新点。
         cookieSig: cookieSig(ck),
       }
-      if (!FileManager.existsSync(root)) FileManager.createDirectorySync(root, true)
-      FileManager.writeAsStringSync(cachePath, JSON.stringify(data))
-      Storage.set('jdbean_cache', data, { shared: true })
-      if (ck) Storage.set('jd_cookie', normalizeCookie(ck), { shared: true })
+      // 缓存和 Cookie 各写各的：缓存写失败不该让 Cookie 也存不上（反之亦然），
+      // 以前它们挤在一个 try 里，一处抛错后面全都不执行，还没有任何提示。
+      try {
+        ensureDir(root)
+        FileManager.writeAsStringSync(cachePath, JSON.stringify(data))
+      } catch (e) {
+        lastWriteError = '缓存写入失败：' + String(e).slice(0, 60) + '；'
+      }
+      try {
+        Storage.set('jdbean_cache', data, { shared: true })
+      } catch (e) {
+        lastWriteError += '缓存写入共享域失败：' + String(e).slice(0, 60) + '；'
+      }
+      if (ck) lastWriteError = saveCookieLocal(normalizeCookie(ck), slotsText) || lastWriteError
       // Cookie 过期检查：总数拉到了但明细报了非 0 的 code（如 code=3），
       // 发一次通知提醒重抓；没过期就把上次的通知标记清掉。
       if (isCookieExpired('', bean.detailError || '')) {
@@ -234,12 +323,27 @@ function App() {
     if (input && stored) {
       rows.push(`输入框和共享域：${cookieSig(input) === cookieSig(stored) ? '同一串' : '不是同一串'}`)
     }
+    if (input && fromBoxJs) {
+      // 截图里输入框和 BoxJs 是同一串 2875 字符，说明「重新抓的」其实就是同一份，
+      // 写出来比让用户自己比长度靠谱
+      rows.push(`输入框和 BoxJs：${cookieSig(input) === cookieSig(fromBoxJs) ? '同一串（不是新抓的）' : '不是同一串'}`)
+    }
+    rows.push(`输入框的值来自：${cookieOrigin}`)
+    // 本地存储到底能不能写——「共享域：没有」+「小组件读到 0 字符」时，
+    // 十有八九是这里出了问题，以前被 try/catch 吞掉了。
+    rows.push(...storageReport())
     // 小组件是另一个进程，App 里检查通过不代表它也能读到——
     // 这里把小组件上一次运行时自己记的「读到多少字符」摆出来对照。
     try {
       const seen: any = Storage.get('jdbean_widget_seen', { shared: true })
       if (seen) {
-        rows.push(`小组件 ${seen.at || ''}：读到 Cookie ${seen.cookieLen || 0} 字符${seen.fetched ? '，拉取成功' : '，拉取失败'}`)
+        rows.push(
+          `小组件 ${seen.at || ''}：本地读到 Cookie ${seen.cookieLen || 0} 字符` +
+            (seen.usedLen
+              ? `，实际用的是 ${seen.usedLen} 字符（${seen.usedLocal ? '本地那串' : 'BoxJs/其它来源'}）`
+              : '') +
+            `${seen.fetched ? '，拉取成功' : '，拉取失败'}`,
+        )
         if (seen.lastErrorFull) rows.push(`小组件原因：${seen.lastErrorFull}`)
       } else {
         rows.push('小组件：还没有运行记录（到更新点或打开 App 后会写一条）')
@@ -251,7 +355,10 @@ function App() {
   useEffect(() => {
     try {
       const v: any = Storage.get('jd_cookie', { shared: true })
-      if (typeof v === 'string' && v.trim()) setCookie(normalizeCookie(v))
+      if (typeof v === 'string' && v.trim()) {
+        setCookie(normalizeCookie(v))
+        cookieOrigin = '共享域'
+      }
     } catch (e) {}
     if (FileManager.existsSync(prefPath)) {
       try {
@@ -266,6 +373,7 @@ function App() {
             setDiag(`输入框里的 Cookie 已自动整理：${cookieInfo(raw)}\n点「保存并验证 Cookie」把整理后的存下来。`)
           }
           setCookie(clean)
+          cookieOrigin = 'preference.json'
         }
         if (pref.slots) setSlotsText(String(pref.slots))
       } catch (e) {
@@ -304,15 +412,17 @@ function App() {
     if (payload === lastSavedPref) return
     const timer = setTimeout(() => {
       lastSavedPref = payload
+      // 写盘写整理后的：输入框里可能还带着换行/引号，原样落盘
+      // 会让小组件那边（另一个进程）也读到脏串。
+      const clean = normalizeCookie(cookie)
+      lastWriteError = clean ? saveCookieLocal(clean, slotsText) : ''
+      // 刷新时间点单独写：它和 Cookie 没关系，Cookie 写失败也不该连累它
       try {
-        if (!FileManager.existsSync(root)) {
-          FileManager.createDirectorySync(root, true)
-        }
-        // 写盘写整理后的：输入框里可能还带着换行/引号，原样落盘
-        // 会让小组件那边（另一个进程）也读到脏串。
-        FileManager.writeAsStringSync(prefPath, JSON.stringify({ cookie: normalizeCookie(cookie), slots: slotsText }))
-        if (cookie) Storage.set('jd_cookie', normalizeCookie(cookie), { shared: true })
         Storage.set('jd_refresh_slots', slotsText, { shared: true })
+      } catch (e) {
+        lastWriteError += '刷新时间写入失败：' + String(e).slice(0, 40) + '；'
+      }
+      try {
         Widget.reloadAll()
       } catch (e) {}
     }, 800)
@@ -421,7 +531,17 @@ function App() {
               setDiag(`验证中…（${info}）`)
               const r = await probeCookie(raw)
               if (/^正常/.test(r)) {
-                setDiag(`${info}\n验证：${r}`)
+                // 验证通过才写盘，不覆盖还能用的那串。
+                // 写完把结果说出来——以前这里也是 try/catch 吞掉，
+                // 存失败的话用户会一直以为「存好了」，下次打开又读不到。
+                const writeErr = saveCookieLocal(ck, slotsText)
+                lastWriteError = writeErr
+                lastSavedPref = JSON.stringify({ cookie: ck, slots: slotsText })
+                cookieOrigin = '手动粘贴'
+                setDiag(
+                  `${info}\n验证：${r}\n` +
+                    (writeErr ? `⚠️ 保存出错：${writeErr}` : '已保存到共享域和 preference.json。'),
+                )
               } else {
                 // 最常见的误会：以为「重新抓了」，其实抓到的还是同一串旧 Cookie。
                 // 指纹只认 pt_key，一样就是同一串，直接说出来，省得反复试。
@@ -435,13 +555,6 @@ function App() {
                 )
                 return
               }
-              try {
-                if (!FileManager.existsSync(root)) FileManager.createDirectorySync(root, true)
-                const payload = JSON.stringify({ cookie: ck, slots: slotsText })
-                FileManager.writeAsStringSync(prefPath, payload)
-                lastSavedPref = payload
-                Storage.set('jd_cookie', ck, { shared: true })
-              } catch (e) {}
               // 输入框也换成干净的那串，别让用户下次打开又看到 2881 字符
               if (ck !== raw) setCookie(ck)
               // 立刻让小组件用新 Cookie 重跑一次，不用等下一个更新点
@@ -457,8 +570,10 @@ function App() {
             拉取失败时点一下：分别用「输入框 / 共享域 / BoxJs」里的 Cookie 各请求一次京豆总数。
             每行先报这串长什么样（多少字符、整理掉多少、pt_key 多长、有没有重复的 pt_key），
             再报能不能登录——缺 pt_key、被服务器拒（retcode），还是请求超时。
-            如果被拒，会再拿精简版（只留 pt_key/pt_pin）试一次，最后换 wq.jd.com 那个老接口对照，
-            所以能分清是「这串 Cookie 真失效了」还是「查京豆的接口不认了」。
+            被拒时会再拿精简版（只留 pt_key/pt_pin）试一次，并发一次**不带 Cookie 的基准请求**：
+            基准也回同样的 retcode，才说明接口本身正常、问题在这串 pt_key；
+            基准回别的，就写「结论待定」，不会让你白抓一遍 Cookie。
+            最后还会报本地存储能不能写（共享域写进去读不读得回来、preference.json 在不在）。
           </Text>
         </Section>
         <Section header={<Text>刷新时间</Text>}>

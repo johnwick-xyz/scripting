@@ -535,6 +535,10 @@ function shouldFetch(
   // 这次失败的原因（没缓存时 cached 是 null，没地方存，单独记一份给诊断用）
   let failMsg = ''
   let failError = ''
+  // 这次实际用的是哪串 Cookie（本地没有时会去问 BoxJs）。
+  // 记录里只写「本地读到多少字符」是不够的：本地 0 字符时它其实用的是 BoxJs 那串，
+  // 不写出来 App 里就看不出「读不到」和「用错了」的区别。
+  let usedCookie = ''
 
   if (needFetch) {
     try {
@@ -544,6 +548,7 @@ function shouldFetch(
         fetchBeanAuto({ boxjsMs: 2000, pageTimeoutMs: 5000 }),
         FETCH_BUDGET_MS,
       )
+      usedCookie = r.cookie || ''
       const b = r.bean
       const ms = Date.now()
       const data: BeanData = {
@@ -622,6 +627,9 @@ function shouldFetch(
         at: fmtTime(new Date()),
         cookieLen: getStoredCookie().length,
         cookieSig: nowSig,
+        // 成功时才知道用了哪串；失败时失败原因里会带「试过：某来源 N字符 → 被拒」
+        usedLen: usedCookie.length,
+        usedLocal: !!usedCookie && cookieSig(usedCookie) === nowSig,
         fetched: !!(shown && !shown.fromCache),
         lastError: (shown && shown.lastError) || failError,
         lastErrorFull: (shown && shown.lastErrorFull) || failMsg.slice(0, 200),
