@@ -1,4 +1,4 @@
-import { Notification, Widget, fetch } from 'scripting'
+import { FileManager, Notification, Path, Script, Storage, Widget, fetch } from 'scripting'
 
 export const vmin = (num: number) => {
   const { width, height } = Widget.displaySize
@@ -73,6 +73,53 @@ export async function notifyCookieExpired(): Promise<void> {
 export function clearCookieExpiredFlag(): void {
   try {
     Storage.set(COOKIE_EXPIRED_KEY, 0, { shared: true })
+  } catch (e) {}
+}
+
+// ---- Cookie 读取 / 指纹 / 回写 ----
+//
+// 这里以前有个真问题：小组件读 Cookie 的顺序是「共享域 → preference.json →
+// BoxJs」，共享域里存的永远是上一次用过的那串。Cookie 过期后用户在 Loon
+// 里重新抓了一串（BoxJs 里已经是新的），小组件到点还是先拿共享域里那串旧的
+// 去请求，一直失败、一直显示缓存——表现就是「重新抓了 Cookie，到点还是不更新」。
+// 现在共享域/preference 里的只当「本地候选」，一旦它被判为过期，就去 BoxJs
+// 拿新抓的再试一次，成功就把新的写回共享域（价格那个 App 下次也直接能用）。
+
+// 京东登录态的核心是 pt_key，换号 / 重新登录它一定变。
+// 拿不到 pt_key 时退回「长度 + 首尾片段」，也足够区分是不是同一串。
+export function cookieSig(cookie: string): string {
+  const s = String(cookie || '').trim()
+  if (!s) return ''
+  const m = s.match(/(?:^|;\s*)pt_key=([^;]+)/)
+  const key = m ? m[1] : s
+  return `${key.length}:${key.slice(0, 10)}:${key.slice(-6)}`
+}
+
+// 本地能拿到的 Cookie（都不走网络，小组件里最快）：
+// 1) Storage 共享域（价格 App / 本 App 写进去的）
+// 2) 本项目的 preference.json
+export function getStoredCookie(): string {
+  try {
+    const v: any = Storage.get('jd_cookie', { shared: true })
+    if (typeof v === 'string' && v.trim()) return v.trim()
+  } catch (e) {}
+  try {
+    const root = Path.join(FileManager.appGroupDocumentsDirectory, Script.name)
+    const prefPath = Path.join(root, 'preference.json')
+    if (FileManager.existsSync(prefPath)) {
+      const pref = JSON.parse(FileManager.readAsStringSync(prefPath) || '{}')
+      if (pref.cookie) return String(pref.cookie).trim()
+    }
+  } catch (e) {}
+  return ''
+}
+
+// 抓到新的就写回共享域，价格那个小组件/App 也跟着用新的。
+export function saveSharedCookie(cookie: string): void {
+  const s = String(cookie || '').trim()
+  if (!s) return
+  try {
+    Storage.set('jd_cookie', s, { shared: true })
   } catch (e) {}
 }
 
@@ -360,4 +407,87 @@ export async function fetchBean(
   }
 
   return { total, nickname, avatarUrl, days, detailError, detailDebug }
+}
+
+// 带「过期自动换新 Cookie 重试」的取数。
+//
+// 这是这次修的核心：Cookie 过期 → 用户在 Loon 里重新抓了一串 → 共享域里
+// 还是旧的那串 → 小组件到点仍然拿旧的去请求 → 失败 → 显示缓存，
+// 看起来就是「重新抓了 Cookie，到点不自动更新」。
+// 现在：先用本地那串（不花网络时间），一旦被判为过期，就去 BoxJs 拿 Loon
+// 新抓的那串比对指纹，不一样就再试一次；成功就把新的写回共享域。
+//
+// App 里可以传 preferBoxJs：先问 BoxJs（Loon 刚抓的就是最新的），
+// 不行再用本地存的——换了京东账号重新登录时，这样才会立刻切到新账号。
+export interface BeanAutoResult {
+  bean: BeanResult
+  cookie: string
+  // true = 这次用的不是本地存的那串（说明换过 Cookie）
+  refreshed: boolean
+}
+
+export async function fetchBeanAuto(opts?: {
+  boxjsMs?: number
+  pageTimeoutMs?: number
+  preferBoxJs?: boolean
+}): Promise<BeanAutoResult> {
+  const boxjsMs = (opts && opts.boxjsMs) || 2000
+  const pageTimeoutMs = (opts && opts.pageTimeoutMs) || 5000
+  const preferBoxJs = !!(opts && opts.preferBoxJs)
+
+  const local = getStoredCookie()
+  const localSig = cookieSig(local)
+  let boxjsCookie = ''
+  let boxjsAsked = false
+  let partial: BeanAutoResult | null = null
+  let lastErr: any = null
+
+  const askBoxJs = async (ms: number): Promise<string> => {
+    if (boxjsAsked) return boxjsCookie
+    boxjsAsked = true
+    boxjsCookie = await getBoxJsCookie(ms)
+    return boxjsCookie
+  }
+
+  // 试一串 Cookie：完整成功返回结果；被服务器拒（过期/code=非0）返回 null
+  // 并留下 partial；网络错误（超时/断网）直接抛，不要误判成 Cookie 问题。
+  const tryCookie = async (cookie: string): Promise<BeanAutoResult | null> => {
+    if (!cookie) return null
+    const sig = cookieSig(cookie)
+    try {
+      const bean = await fetchBean(cookie, { pageTimeoutMs })
+      const out: BeanAutoResult = { bean, cookie, refreshed: !!localSig && sig !== localSig }
+      if (!bean.detailError) {
+        if (sig !== localSig) saveSharedCookie(cookie)
+        return out
+      }
+      // 总数拿到了、明细被拒：留作后备，继续试下一串
+      if (!partial) partial = out
+      return null
+    } catch (e) {
+      lastErr = e
+      if (!isCookieExpired(String(e), '')) throw e
+      return null
+    }
+  }
+
+  // 1) 先用优先的那串：小组件用本地的（快），App 用 BoxJs 的（最新）
+  let first = preferBoxJs ? await askBoxJs(boxjsMs) : local
+  // BoxJs 没起来 / 里面没有（App 里只手动填过 Cookie）→ 退回另一串
+  if (!first) first = preferBoxJs ? local : await askBoxJs(boxjsMs + 500)
+  if (!first) throw new Error('还没拿到 Cookie')
+
+  const r1 = await tryCookie(first)
+  if (r1) return r1
+
+  // 2) 换另一串再试一次（指纹一样就不用重试了）
+  const alt = preferBoxJs ? local : await askBoxJs(boxjsMs)
+  if (alt && cookieSig(alt) !== cookieSig(first)) {
+    const r2 = await tryCookie(alt)
+    if (r2) return r2
+  }
+
+  // 3) 都不完整：有总数就先显示总数（明细下次再说）
+  if (partial) return partial
+  throw lastErr || new Error('Cookie 可能过期了，本地和 BoxJs 里都没有能用的')
 }

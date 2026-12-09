@@ -8,7 +8,7 @@ import {
   Widget,
   modifiers,
 } from 'scripting'
-import { rpt, parseSlots, DEFAULT_SLOTS, isCookieExpired, notifyCookieExpired, clearCookieExpiredFlag, fetchBean, getBoxJsCookie, withTimeout } from './utils'
+import { rpt, parseSlots, DEFAULT_SLOTS, isCookieExpired, notifyCookieExpired, clearCookieExpiredFlag, fetchBeanAuto, getStoredCookie, cookieSig, withTimeout } from './utils'
 
 // 京东京豆 Scripting 小组件
 // 参考脑瓜（anker1209）的京东合一 v2（JD-in-one-v2.js v2.2.9）
@@ -68,6 +68,11 @@ interface BeanData {
   // 同一个更新点失败了几次，够 FAIL_MAX_PER_SLOT 就等下一个更新点。
   failCount?: number
   failSlotTs?: string
+  // 上次用哪串 Cookie 拉的（指纹）。用户重新抓了 Cookie，指纹一变，
+  // 就不用再等 5 分钟/下一个更新点，下一次唤醒立刻重试。
+  cookieSig?: string
+  // 失败原因（只给底行显示，不影响有缓存时的展示）。
+  lastError?: string
 }
 
 // 更新时间点是用户在 App 里填的（默认 9:00、15:00、21:00），
@@ -149,30 +154,12 @@ function dayOf(data: BeanData, dateStr: string): DayBean | null {
 }
 
 // ---- 取数 ----
-// 真正的取数逻辑在 utils.tsx 的 fetchBean()，App 和小组件共用同一份，
-// 不再两边各抄一遍（以前改一边忘一边，两边数据显示会不一样）。
-// 这里只管 Cookie 和把结果包成小组件要的结构。
-
-async function getCookie(): Promise<string> {
-  // 1) 共享域（价格那个 App 写进去的，本地读，最快）
-  try {
-    const v: any = Storage.get('jd_cookie', { shared: true })
-    if (typeof v === 'string' && v.trim()) return v.trim()
-  } catch (e) {}
-  // 2) 本项目的 preference.json
-  try {
-    const root = Path.join(FileManager.appGroupDocumentsDirectory, Script.name)
-    const prefPath = Path.join(root, 'preference.json')
-    if (FileManager.existsSync(prefPath)) {
-      const pref = JSON.parse(FileManager.readAsStringSync(prefPath) || '{}')
-      if (pref.cookie) return String(pref.cookie)
-    }
-  } catch (e) {}
-  // 3) BoxJs（两个地址并行问，1.5 秒拿不到就当没有）
-  //    以前是串行等两个 3 秒，光这一步最多吃掉 6 秒，
-  //    小组件总共才那么点预算，明细经常因此被砍成 0。
-  return await getBoxJsCookie(1500)
-}
+// 真正的取数逻辑在 utils.tsx 的 fetchBeanAuto()，App 和小组件共用同一份。
+// 它负责：先用本地 Cookie → 被判过期就换 BoxJs 里 Loon 新抓的那串重试 →
+// 成功把新 Cookie 写回共享域。以前这里是「只用共享域里那串旧的」，
+// 于是用户重新抓了 Cookie，小组件到点仍然拿旧的请求、一直失败。
+//
+// 这里只管把结果包成小组件要的结构。
 
 // ---- 读 / 写缓存 ----
 
@@ -304,11 +291,12 @@ function TotalBlock({ data, compact }: { data: BeanData; compact?: boolean }) {
 
 function Footer({ data, compact }: { data: BeanData; compact?: boolean }) {
   const f = compact ? 11 : 13
+  const tail = data.detailError ? ` · 明细${data.detailError}` : data.fromCache && data.lastError ? ` · ${data.lastError}` : ''
   return (
     <Text font={f} foregroundStyle="secondaryLabel" lineLimit={1} minScaleFactor={0.7}>
       {data.fromCache ? '缓存 ' : ''}
       {data.updatedAt} 更新
-      {data.detailError ? ` · 明细${data.detailError}` : ''}
+      {tail}
     </Text>
   )
 }
@@ -495,15 +483,21 @@ function planNextReload(now: Date, slots: number[], retry: boolean): Date {
 
 // 该不该拉：最近过去的那个更新点还没有数据，且没有刚试过 / 试太多次。
 // 抽成函数是为了单独测它——这地方错一次就是「到点不刷新」。
+//
+// cookieChanged：用户重新抓了 Cookie（指纹变了）。这种情况下上次的失败是
+// 旧 Cookie 造成的，跟「刚试过」「试满 3 次」都没关系，直接放行——
+// 不然重新抓到 Cookie 后还得傻等到下一个更新点。
 function shouldFetch(
   cached: BeanData | null,
   slotTs: number,
   sinceTry: number,
   failInSlot: number,
+  cookieChanged: boolean,
 ): boolean {
   if (!cached || cached.total == null) return true
   const updatedTs = cached.updatedTs || 0
   if (updatedTs >= slotTs) return false
+  if (cookieChanged) return true
   return sinceTry > MIN_RETRY_GAP_MS && failInSlot < FAIL_MAX_PER_SLOT
 }
 
@@ -527,36 +521,40 @@ function shouldFetch(
   const slotKey = String(slotTs)
   const failInSlot = cached && cached.failSlotTs === slotKey ? cached.failCount || 0 : 0
 
-  const needFetch = shouldFetch(cached, slotTs, sinceTry, failInSlot)
+  // 现在手里的 Cookie 和「上次失败时用的那串」是不是同一串。
+  // 只读共享域/preference，本地操作，不花小组件预算。
+  const nowSig = cookieSig(getStoredCookie())
+  const cookieChanged = !!(nowSig && cached && cached.cookieSig && nowSig !== cached.cookieSig)
+
+  const needFetch = shouldFetch(cached, slotTs, sinceTry, failInSlot, cookieChanged)
 
   let shown: BeanData | null = hasData ? cached : null
   let retry = false
 
   if (needFetch) {
     try {
-      const data = await withTimeout(
-        (async () => {
-          const cookie = await getCookie()
-          if (!cookie) throw new Error('还没拿到 Cookie')
-          const b = await fetchBean(cookie, { pageTimeoutMs: 5000 })
-          const ms = Date.now()
-          const out: BeanData = {
-            total: b.total,
-            nickname: b.nickname,
-            avatarUrl: b.avatarUrl,
-            days: b.days,
-            updatedAt: fmtTime(new Date(ms)),
-            updatedTs: ms,
-            fromCache: false,
-            error: '',
-            detailError: b.detailError,
-            detailDebug: b.detailDebug,
-          }
-          if (cached && cached.avatarPath) out.avatarPath = cached.avatarPath
-          return out
-        })(),
+      // fetchBeanAuto 内部会处理「本地 Cookie 过期 → 换 BoxJs 新抓的再试 →
+      // 成功写回共享域」，所以重新抓到 Cookie 之后，这里第一次就能拿到数据。
+      const r = await withTimeout(
+        fetchBeanAuto({ boxjsMs: 2000, pageTimeoutMs: 5000 }),
         FETCH_BUDGET_MS,
       )
+      const b = r.bean
+      const ms = Date.now()
+      const data: BeanData = {
+        total: b.total,
+        nickname: b.nickname,
+        avatarUrl: b.avatarUrl,
+        days: b.days,
+        updatedAt: fmtTime(new Date(ms)),
+        updatedTs: ms,
+        fromCache: false,
+        error: '',
+        detailError: b.detailError,
+        detailDebug: b.detailDebug,
+        cookieSig: cookieSig(r.cookie),
+      }
+      if (cached && cached.avatarPath) data.avatarPath = cached.avatarPath
       saveCache(data)
       // Cookie 过期检查：总数拉到了但明细报了非 0 的 code（如 code=3），
       // 说明服务器拒了这次请求，大概率是 Cookie 过期，发一次通知提醒重抓；
@@ -574,7 +572,8 @@ function shouldFetch(
       // 拉失败：不转圈、不报错页，显示旧数据，但记下「这次试过了」，
       // 10 分钟后再试，不用像以前那样白等 6 小时。
       retry = true
-      if (isCookieExpired(String(e), '')) {
+      const msg = String(e)
+      if (isCookieExpired(msg, '')) {
         void notifyCookieExpired()
       }
       if (cached) {
@@ -583,6 +582,9 @@ function shouldFetch(
         cached.failCount = failInSlot + 1
         cached.failSlotTs = slotKey
         cached.fromCache = true
+        // 记下这次用的是哪串 Cookie：用户换新的之后，下一次唤醒立刻重试
+        if (nowSig) cached.cookieSig = nowSig
+        cached.lastError = /超时/.test(msg) ? '请求超时' : '拉取失败'
         try {
           saveCache(cached)
         } catch (e2) {}
@@ -595,16 +597,35 @@ function shouldFetch(
 
   // ⚠️ 整次运行只 present 一次，而且必须在所有耗时操作之后：
   //    present 一返回上下文就被销毁，后面再写代码也不会执行。
+  //
+  // 第二个参数必须是 WidgetReloadPolicy 本身（{ policy, date }），
+  // **不能**再套一层 { reloadPolicy: ... }：套了运行时读不到 policy 字段，
+  // 会退回默认策略（atEnd），系统就再也不按我们算的时间唤醒——
+  // 这正是「到点不自动更新、只有打开 App 才变」的直接原因。
   if (shown && shown.total != null) {
-    Widget.present(<WidgetView data={shown} />, {
-      reloadPolicy: { policy: 'after', date: nextReload },
-    })
+    Widget.present(<WidgetView data={shown} />, { policy: 'after', date: nextReload })
     return
   }
   // 这里以前没带刷新策略，默认 atEnd，系统可能再也不安排唤醒——
   // 小组件从此「死」在错误页，只能靠打开 App 救回来。
   Widget.present(
     <ErrorView message="还没数据。打开一次 App，它会自动拉京豆数据并刷新小组件。" />,
-    { reloadPolicy: { policy: 'after', date: planNextReload(now, slots, true) } },
+    { policy: 'after', date: planNextReload(now, slots, true) },
   )
-})()
+})().catch(() => {
+  // 兜底：入口任何地方抛错都不能让小组件空白，也不能丢掉「下次唤醒」。
+  try {
+    const cached = readCached()
+    const next = planNextReload(new Date(), getSlots(), true)
+    if (cached && cached.total != null) {
+      Widget.present(<WidgetView data={cached} />, { policy: 'after', date: next })
+      return
+    }
+  } catch (e2) {}
+  try {
+    Widget.present(<ErrorView message="还没数据。打开一次 App 试试。" />, {
+      policy: 'after',
+      date: planNextReload(new Date(), getSlots(), true),
+    })
+  } catch (e3) {}
+})

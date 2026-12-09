@@ -22,8 +22,8 @@ import {
   isCookieExpired,
   notifyCookieExpired,
   clearCookieExpiredFlag,
-  fetchBean,
-  getBoxJsCookie,
+  fetchBeanAuto,
+  cookieSig,
   type DayBean,
 } from './utils'
 
@@ -130,30 +130,16 @@ function App() {
     }
     setStatus('正在拉取…')
     try {
-      // Cookie 优先用 BoxJs 里 Loon 新抓的，再用 App 里填过的。
-      // 之前是反过来的：App 里一旦填过（或存过）旧 Cookie，
-      // refresh 就一直用旧的，BoxJs 根本轮不到——
-      // 所以 Loon 明明新抓到了（弹了通知），App 还在用旧 Cookie，
-      // 明细一直「非JSON」。新抓到的就换上，并同步回输入框和共享区，
-      // 小组件下次也跟着用新的。
-      let ck = ''
-      let cookieSource = '输入框'
-      // 两个 BoxJs 地址并行问（1.5 秒内），比以前串行等 2×3 秒快很多
-      const fromBoxJs = await getBoxJsCookie(1500)
-      if (fromBoxJs) {
-        ck = fromBoxJs
-        cookieSource = 'BoxJs'
-      }
-      if (ck && ck !== cookie) {
-        setCookie(ck)
-      } else if (!ck) {
-        ck = cookie
-      }
-      if (!ck)
-        throw new Error(
-          '还没拿到 Cookie。京豆接口必须登录才能拉，和价格那个不一样（价格不用 Cookie 也能拉）。先在下面“京东 Cookie”里粘贴一次，或用 Loon 装 Jd.lpx 抓一次。',
-        )
-      const bean = await fetchBean(ck)
+      // Cookie 优先用 BoxJs 里 Loon 新抓的（最新），再退回本地存的那串。
+      // 以前这里先问 BoxJs 但小组件那边是反过来的（先读共享域里旧的），
+      // 所以「重新抓了 Cookie，到点还是不更新」。现在两边统一走
+      // utils 的 fetchBeanAuto：过期就换另一串重试，成功就把新的写回共享域，
+      // 小组件下一次唤醒直接用新的。
+      const r = await fetchBeanAuto({ boxjsMs: 1500, preferBoxJs: true })
+      const bean = r.bean
+      const ck = r.cookie
+      const cookieSource = r.refreshed ? '新抓的 Cookie' : '本地存的 Cookie'
+      if (ck && ck !== cookie) setCookie(ck)
       let local = ''
       if (bean.avatarUrl) local = await downloadAvatar(bean.avatarUrl)
       if (!local && FileManager.existsSync(avatarPath)) local = avatarPath
@@ -175,6 +161,9 @@ function App() {
         error: '',
         detailError: bean.detailError,
         detailDebug: bean.detailDebug,
+        // 记下这串 Cookie 的指纹，小组件据此判断「用户换了 Cookie」，
+        // 换了就立刻重试，不用等下一个更新点。
+        cookieSig: cookieSig(ck),
       }
       if (!FileManager.existsSync(root)) FileManager.createDirectorySync(root, true)
       FileManager.writeAsStringSync(cachePath, JSON.stringify(data))
@@ -269,6 +258,13 @@ function App() {
   // 设置加载完后自动拉一次（按更新点那个规则）
   useEffect(() => {
     if (!loaded) return
+    // 每次打开 App 都要求小组件重载一次：如果之前小组件因为旧版本没带刷新策略
+    // 「死」在没有下次唤醒的状态，或者刚换了 Cookie / 刚更新了脚本，
+    // 这一次 reloadAll 能让它重新跑一遍并按新的更新点申请唤醒。
+    // 只在打开时做一次，不会像以前那样每敲一个字符就刷一次。
+    try {
+      Widget.reloadAll()
+    } catch (e) {}
     refresh(true)
   }, [loaded])
 
