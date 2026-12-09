@@ -420,9 +420,19 @@ function App() {
               const info = cookieInfo(raw)
               setDiag(`验证中…（${info}）`)
               const r = await probeCookie(raw)
-              setDiag(`${info}\n验证：${r}`)
-              if (!/^正常/.test(r)) {
-                // 不把验证不过的 Cookie 写进去，免得把还能用的那串覆盖掉
+              if (/^正常/.test(r)) {
+                setDiag(`${info}\n验证：${r}`)
+              } else {
+                // 最常见的误会：以为「重新抓了」，其实抓到的还是同一串旧 Cookie。
+                // 指纹只认 pt_key，一样就是同一串，直接说出来，省得反复试。
+                const stored = getStoredCookie()
+                const same = !!stored && cookieSig(stored) === cookieSig(ck)
+                setDiag(
+                  `${info}\n验证：${r}` +
+                    (same
+                      ? '\n⚠️ 这串的 pt_key 和已经存着的那串完全一样，说明不是新抓的——重新抓一次才有用。'
+                      : '\n没有写入（不覆盖还能用的那串）。'),
+                )
                 return
               }
               try {
@@ -444,9 +454,11 @@ function App() {
           <Button title="检查三处 Cookie" action={() => checkCookies()} />
           {diag ? <Text foregroundStyle="secondaryLabel">{diag}</Text> : null}
           <Text foregroundStyle="secondaryLabel">
-            拉取失败时点一下：分别用「输入框 / 共享域 / BoxJs」里的 Cookie 各请求一次京豆总数，
-            每行先报这串长什么样（多少字符、整理掉多少、有没有重复的 pt_key），
+            拉取失败时点一下：分别用「输入框 / 共享域 / BoxJs」里的 Cookie 各请求一次京豆总数。
+            每行先报这串长什么样（多少字符、整理掉多少、pt_key 多长、有没有重复的 pt_key），
             再报能不能登录——缺 pt_key、被服务器拒（retcode），还是请求超时。
+            如果被拒，会再拿精简版（只留 pt_key/pt_pin）试一次，最后换 wq.jd.com 那个老接口对照，
+            所以能分清是「这串 Cookie 真失效了」还是「查京豆的接口不认了」。
           </Text>
         </Section>
         <Section header={<Text>刷新时间</Text>}>

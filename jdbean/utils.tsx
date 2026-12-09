@@ -197,16 +197,31 @@ export function cookieInfo(raw: string): string {
   if (!before) return '没有'
   const k = countKey(before, 'pt_key')
   const p = countKey(before, 'pt_pin')
+  const pick = (s: string, key: string) => {
+    const m = s.match(new RegExp('(?:^|; )' + key + '=([^;]*)'))
+    return m ? m[1] : ''
+  }
+  const keyVal = pick(after, 'pt_key')
+  const pinVal = pick(after, 'pt_pin')
   const flags: string[] = []
-  if (!/pt_key=/.test(after)) flags.push('缺 pt_key')
-  if (!/pt_pin=/.test(after)) flags.push('缺 pt_pin')
+  if (!keyVal) flags.push('缺 pt_key')
+  if (!pinVal) flags.push('缺 pt_pin')
   if (k.n > 1) flags.push(`pt_key 有 ${k.n} 个${k.distinct > 1 ? '不同值（只能用最后一个）' : ''}`)
   if (p.n > 1) flags.push(`pt_pin 有 ${p.n} 个${p.distinct > 1 ? '不同值' : ''}`)
+  // pt_key 正常一百多字符。太短基本是复制时被截断；带 % 说明被 URL 编码过，
+  // 这两种都会被京东判成没登录，但改法完全不同（重抓 vs 解码）。
+  if (keyVal && keyVal.length < 60) flags.push('pt_key 偏短（可能没复制全）')
+  if (/%[0-9A-Fa-f]{2}/.test(keyVal)) flags.push('pt_key 含 %（可能被 URL 编码）')
+  if (/%[0-9A-Fa-f]{2}/.test(pinVal)) flags.push('pt_pin 含 %（可能被 URL 编码）')
   if (/[\r\n]/.test(before)) flags.push('含换行')
   if (/^\s*cookie\s*:/i.test(before)) flags.push('含 Cookie: 前缀')
   if (/\\["nr]/.test(before)) flags.push('含转义字符')
   const size = before.length === after.length ? `${after.length} 字符` : `${before.length}→${after.length} 字符（已整理）`
-  return size + (flags.length ? '，' + flags.join('、') : '')
+  const parts = [size]
+  // 报出 pt_key 的实际长度：用户对着 Loon 里那串看一眼就知道有没有少
+  if (keyVal) parts.push(`pt_key ${keyVal.length} 字符`)
+  if (flags.length) parts.push(flags.join('、'))
+  return parts.join('，')
 }
 
 // 本地能拿到的 Cookie（都不走网络，小组件里最快）：
@@ -361,8 +376,25 @@ export function getBoxJsCookie(ms = 1500): Promise<string> {
 }
 
 const INFO_URL = 'https://me-api.jd.com/user_new/info/GetJDUserInfoUnion?isLogin=1'
+// 备用「取用户信息」接口。2026-12-09 遇到一种情况：Cookie 格式干净、精简版
+// （只发 pt_key + pt_pin）也被拒，me-api 一律回 retcode=1001。
+// 这时候要么 Cookie 真死了，要么是这个接口不认了——用另一个登录态接口对照一次，
+// 就能把「Cookie 的问题」和「接口的问题」分开。它真能用时也能直接拿京豆总数。
+const ALT_URL = 'https://wq.jd.com/user/info/QueryJDUserInfo?sceneval=2&g_login_type=1'
 const DETAIL_API = 'https://api.m.jd.com/client.action?functionId=getJingBeanBalanceDetail'
 const DETAIL_H5 = 'https://bean.m.jd.com/beanDetail/detail.json'
+
+// 请求「用户信息」类接口并解析 JSON，失败不抛、只带回原因，方便换下一个接口再试。
+async function loadInfo(url: string, headers: any, ms: number): Promise<{ j: any; err?: string }> {
+  const res = await fetchWithTimeout(url, { method: 'GET', headers }, ms)
+  const text = await res.text()
+  if (!text || !text.trim()) return { j: null, err: '用户信息接口返回了空内容' }
+  try {
+    return { j: JSON.parse(text) }
+  } catch (e) {
+    return { j: null, err: '用户信息接口返回的不是 JSON：' + text.slice(0, 80) }
+  }
+}
 
 // 明细先走京东 App 自己的接口（detailList[]），不行再走 H5 接口
 // （jingDetailList[]）。bean.m.jd.com 现在直接回 403 "file-no.2 conf not found"，
@@ -434,11 +466,14 @@ async function fetchDetailPage(
 
 export async function fetchBean(
   cookie: string,
-  opts?: { infoTimeoutMs?: number; pageTimeoutMs?: number; maxPages?: number },
+  opts?: { infoTimeoutMs?: number; pageTimeoutMs?: number; maxPages?: number; tryAlt?: boolean },
 ): Promise<BeanResult> {
   const infoTimeoutMs = (opts && opts.infoTimeoutMs) || 8000
   const pageTimeoutMs = (opts && opts.pageTimeoutMs) || 5000
   const maxPages = (opts && opts.maxPages) || 8
+  // 默认允许换备用接口；fetchBeanAuto 会把它设成「整轮只试一次」，
+  // 免得 4 个候选 Cookie 各多打一个接口、把小组件的时间预算吃光。
+  const tryAlt = !opts || opts.tryAlt !== false
 
   // 所有请求都从这里过，所以在这里统一洗一次：用户在 App 输入框里粘的、
   // 共享域里早先存下的、BoxJs 里 Loon 抓的，都可能带换行/引号/Cookie: 前缀。
@@ -459,21 +494,37 @@ export async function fetchBean(
     Origin: 'https://home.m.jd.com',
     Cookie: cookie,
   }
-  const infoRes = await fetchWithTimeout(INFO_URL, { method: 'GET', headers }, infoTimeoutMs)
-  const infoText = await infoRes.text()
-  let info: any
-  try {
-    info = infoText && infoText.trim() ? JSON.parse(infoText) : null
-  } catch (e) {
-    throw new Error('用户信息接口返回的不是 JSON：' + (infoText || '').slice(0, 80))
+  const first = await loadInfo(INFO_URL, headers, infoTimeoutMs)
+  let info = first.j
+  let altNote = ''
+  const okInfo = (x: any) => !!(x && String(x.retcode) === '0' && x.data && x.data.assetInfo)
+
+  // me-api 不认这串时，拿 wq.jd.com 那个老接口再问一次：能拿到就照用（兜底），
+  // 拿不到就把两个接口的结论一起写进错误信息，别让用户继续猜。
+  if (!okInfo(info) && tryAlt) {
+    const alt = await loadInfo(ALT_URL, headers, infoTimeoutMs)
+    if (alt.j && String(alt.j.retcode) === '0' && alt.j.assetInfo && alt.j.assetInfo.beanNum != null) {
+      info = {
+        retcode: '0',
+        data: { assetInfo: alt.j.assetInfo, userInfo: { baseInfo: alt.j.baseInfo || {} } },
+      }
+      altNote = '（me-api 不认这串，改用 wq.jd.com 拿到的）'
+    } else if (alt.err) {
+      altNote = '；wq.jd.com ' + alt.err.replace('用户信息接口', '')
+    } else {
+      altNote = `；wq.jd.com 回 retcode=${alt.j && alt.j.retcode == null ? '无' : alt.j.retcode}`
+    }
   }
-  if (!info || info.retcode !== '0' || !info.data || !info.data.assetInfo) {
+
+  if (!okInfo(info)) {
+    if (first.err) throw new Error(first.err + altNote)
     const rc = info && info.retcode
     throw new Error(
       '京豆总数拉取失败：' +
-        `retcode=${rc == null ? '无' : rc}` +
+        `me-api retcode=${rc == null ? '无' : rc}` +
         (info && info.msg ? ' ' + info.msg : '') +
-        '，Cookie 可能过期了。注意：京豆接口必须登录才能拉，和价格那个不一样，价格不用 Cookie 也能拉。',
+        altNote +
+        '，Cookie 可能过期了（两个接口都不认这串）。注意：京豆接口必须登录才能拉，和价格那个不一样，价格不用 Cookie 也能拉。',
     )
   }
   const total = Number(info.data.assetInfo.beanNum) || 0
@@ -591,6 +642,9 @@ export async function fetchBeanAuto(opts?: {
   // 试过哪几串、各自为什么不行：失败时拼到错误信息里，
   // 小组件/App 都能看到「到底是哪一串、多少字符、被拒还是超时」。
   const triedLog: string[] = []
+  // 「换备用接口问一次」整轮只做一次：第一串 Cookie 是最可能有效的，
+  // 它都不行基本就能定性了，后面的精简版/BoxJs 没必要每个都多打一个接口。
+  let altTried = false
   // 每串候选都带一个来源标签：输入框 / 共享域 / BoxJs，
   // 精简重试再加「(精简)」。
   // 注意这里按「整串」而不是按指纹记：精简版和整串是同一个 pt_key，
@@ -614,7 +668,9 @@ export async function fetchBeanAuto(opts?: {
     // 按指纹比会认为「没换」，成功之后就不写回共享域，下次又得重试两枪。
     const isLocal = cookie === local
     try {
-      const bean = await fetchBean(cookie, { pageTimeoutMs })
+      const useAlt = !altTried
+      altTried = true
+      const bean = await fetchBean(cookie, { pageTimeoutMs, tryAlt: useAlt })
       const out: BeanAutoResult = { bean, cookie, refreshed: !isLocal }
       if (!bean.detailError) {
         if (!isLocal) saveSharedCookie(cookie)
@@ -625,7 +681,9 @@ export async function fetchBeanAuto(opts?: {
       if (!partial) partial = out
       return null
     } catch (e) {
-      lastErr = e
+      // 只留第一个错误：第一串候选的报错信息最全（带了备用接口的结论），
+      // 后面的精简版/BoxJs 是「再试试」，不该把它覆盖成一句干巴巴的 retcode。
+      if (!lastErr) lastErr = e
       triedLog.push(`${tag} → ${/超时|timeout/i.test(String(e)) ? '超时' : '被拒'}`)
       if (!isCookieExpired(String(e), '')) throw e
       return null
@@ -701,6 +759,8 @@ export async function fetchBeanAuto(opts?: {
 // 服务器回 retcode=1001，看起来像「Cookie 过期」，其实洗一下就好。
 // 洗完还是 1001，就再拿精简版（只留 pt_key/pt_pin）试一次——
 // 那是「一串里两个不同 pt_key」的典型症状。
+// 精简版也被拒，最后换 wq.jd.com 那个老接口对照一次：它认，说明是 me-api 的问题；
+// 它也不认，才敢下「这串真的失效了」的结论。
 function probeOnce(ck: string, timeoutMs: number): Promise<{ ok: boolean; rc?: any; msg?: string; body?: any; note?: string }> {
   return fetchWithTimeout(
     INFO_URL,
@@ -728,6 +788,42 @@ function probeOnce(ck: string, timeoutMs: number): Promise<{ ok: boolean; rc?: a
   })
 }
 
+// 换 wq.jd.com 那个老登录态接口问一次：只回答「这串还算不算登录」，
+// 拿不到京豆数也没关系，能把「Cookie 死了」和「me-api 不认了」分开就够了。
+async function probeAlt(ck: string, timeoutMs: number): Promise<string> {
+  try {
+    const res = await fetchWithTimeout(
+      ALT_URL,
+      {
+        method: 'GET',
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
+          Accept: 'application/json, text/plain, */*',
+          Referer: 'https://home.m.jd.com/',
+          Cookie: ck,
+        },
+      },
+      timeoutMs,
+    )
+    const text = await res.text()
+    let j: any = null
+    try {
+      j = text && text.trim() ? JSON.parse(text) : null
+    } catch (e) {
+      return `没认出返回内容（HTTP${res.status}）`
+    }
+    const rc = j && j.retcode
+    if (String(rc) === '0') {
+      const nick = (j.baseInfo && j.baseInfo.nickname) || ''
+      return nick ? `正常（昵称 ${nick}）` : '正常（没给昵称）'
+    }
+    return `也拒（retcode=${rc == null ? '无' : rc}）`
+  } catch (e) {
+    return '请求失败'
+  }
+}
+
 export async function probeCookie(cookie: string, timeoutMs = 8000): Promise<string> {
   const raw = String(cookie || '').trim()
   if (!raw) return '没有这串'
@@ -749,8 +845,13 @@ export async function probeCookie(cookie: string, timeoutMs = 8000): Promise<str
       const r2 = await probeOnce(slim, timeoutMs)
       if (r2.ok) return `正常（京豆 ${r2.body.beanNum}，${tag}，但只认精简版：整串里有干扰字段）`
     }
-    const hint = String(r.rc) === '1001' ? '，需要重新抓' : ''
-    return `被拒：retcode=${r.rc == null ? '无' : r.rc}${r.msg ? ' ' + r.msg : ''}（${tag}）${hint}`
+    // 连精简版都被拒，就换个登录态接口对照一次，把「Cookie 死了」和
+    // 「这个接口不认了」分开——这两种情况要用户做的事完全不一样。
+    const alt = await probeAlt(ck, timeoutMs)
+    const verdict = /^正常/.test(alt)
+      ? `；但 wq.jd.com ${alt} → Cookie 还有效，是这个查京豆的接口不认，先别重抓`
+      : `；wq.jd.com ${alt} → 两个接口都不认，这串确实失效了，需要重新抓`
+    return `被拒：retcode=${r.rc == null ? '无' : r.rc}${r.msg ? ' ' + r.msg : ''}（${tag}）${verdict}`
   } catch (e) {
     return '请求失败：' + String(e).slice(0, 50) + `（${tag}）`
   }
