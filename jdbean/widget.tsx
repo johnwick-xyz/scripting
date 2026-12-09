@@ -73,6 +73,8 @@ interface BeanData {
   cookieSig?: string
   // 失败原因（只给底行显示，不影响有缓存时的展示）。
   lastError?: string
+  // 完整的失败原因，App 的诊断区显示（底行放不下）。
+  lastErrorFull?: string
 }
 
 // 更新时间点是用户在 App 里填的（默认 9:00、15:00、21:00），
@@ -530,6 +532,9 @@ function shouldFetch(
 
   let shown: BeanData | null = hasData ? cached : null
   let retry = false
+  // 这次失败的原因（没缓存时 cached 是 null，没地方存，单独记一份给诊断用）
+  let failMsg = ''
+  let failError = ''
 
   if (needFetch) {
     try {
@@ -573,6 +578,12 @@ function shouldFetch(
       // 10 分钟后再试，不用像以前那样白等 6 小时。
       retry = true
       const msg = String(e)
+      failMsg = msg
+      failError = /超时|timeout|timed out/.test(msg.toLowerCase())
+        ? '请求超时'
+        : /cookie|登录|retcode|code=|还没拿到/.test(msg.toLowerCase())
+          ? 'Cookie 无效'
+          : '拉取失败'
       if (isCookieExpired(msg, '')) {
         void notifyCookieExpired()
       }
@@ -584,7 +595,11 @@ function shouldFetch(
         cached.fromCache = true
         // 记下这次用的是哪串 Cookie：用户换新的之后，下一次唤醒立刻重试
         if (nowSig) cached.cookieSig = nowSig
-        cached.lastError = /超时/.test(msg) ? '请求超时' : '拉取失败'
+        // 底行要能看出是哪一类失败，别一律「拉取失败」——
+        // 用户看到这四个字根本没法判断是网络、Cookie 还是接口抽风。
+        cached.lastError = failError
+        // 完整原因留给 App 的诊断区看（底行放不下）
+        cached.lastErrorFull = msg.slice(0, 200)
         try {
           saveCache(cached)
         } catch (e2) {}
@@ -594,6 +609,27 @@ function shouldFetch(
   }
 
   const nextReload = planNextReload(now, slots, retry)
+
+  // 把「这次小组件到底读到了什么」写回共享域。
+  // 目的：App 和小组件是两个进程，App 里自检说 Cookie 正常、小组件却报
+  // Cookie 无效时，只能靠猜是「小组件读不到共享域」还是「读到的还是旧的」。
+  // 有了这条记录，App 里一眼就能看出小组件那次读到多少字符、用的哪个指纹。
+  try {
+    Storage.set(
+      'jdbean_widget_seen',
+      {
+        ts: Date.now(),
+        at: fmtTime(new Date()),
+        cookieLen: getStoredCookie().length,
+        cookieSig: nowSig,
+        fetched: !!(shown && !shown.fromCache),
+        lastError: (shown && shown.lastError) || failError,
+        lastErrorFull: (shown && shown.lastErrorFull) || failMsg.slice(0, 200),
+        detailError: (shown && shown.detailError) || '',
+      },
+      { shared: true },
+    )
+  } catch (e) {}
 
   // ⚠️ 整次运行只 present 一次，而且必须在所有耗时操作之后：
   //    present 一返回上下文就被销毁，后面再写代码也不会执行。

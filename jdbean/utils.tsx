@@ -314,9 +314,16 @@ export async function fetchBean(
   const pageTimeoutMs = (opts && opts.pageTimeoutMs) || 5000
   const maxPages = (opts && opts.maxPages) || 8
 
+  // 只带 UA + Cookie 时，京东偶尔会回 retcode=0 但 data 里没有 assetInfo
+  // （看起来像「Cookie 没更新成功」，其实是请求头不像 App/网页端）。
+  // 把 App/H5 都会带的几个头补齐，成本为零。
   const headers: any = {
     'User-Agent':
       'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
+    Accept: 'application/json, text/plain, */*',
+    'Accept-Language': 'zh-CN,zh;q=0.9',
+    Referer: 'https://home.m.jd.com/',
+    Origin: 'https://home.m.jd.com',
     Cookie: cookie,
   }
   const infoRes = await fetchWithTimeout(INFO_URL, { method: 'GET', headers }, infoTimeoutMs)
@@ -328,9 +335,11 @@ export async function fetchBean(
     throw new Error('用户信息接口返回的不是 JSON：' + (infoText || '').slice(0, 80))
   }
   if (!info || info.retcode !== '0' || !info.data || !info.data.assetInfo) {
+    const rc = info && info.retcode
     throw new Error(
-      '京豆总数拉取失败' +
-        (info && info.msg ? '：' + info.msg : '') +
+      '京豆总数拉取失败：' +
+        `retcode=${rc == null ? '无' : rc}` +
+        (info && info.msg ? ' ' + info.msg : '') +
         '，Cookie 可能过期了。注意：京豆接口必须登录才能拉，和价格那个不一样，价格不用 Cookie 也能拉。',
     )
   }
@@ -430,10 +439,16 @@ export async function fetchBeanAuto(opts?: {
   boxjsMs?: number
   pageTimeoutMs?: number
   preferBoxJs?: boolean
+  // App 输入框里刚粘贴的 Cookie：优先级最高。
+  // 以前这里只读「共享域 / preference / BoxJs」，输入框里的值要等
+  // 800ms 防抖写盘之后才算数——粘完立刻点“刷新京豆”就会拿旧 Cookie 去请求，
+  // 报「拉取失败」，看起来就像「明明更新了 Cookie 还是失败」。
+  extraCookie?: string
 }): Promise<BeanAutoResult> {
   const boxjsMs = (opts && opts.boxjsMs) || 2000
   const pageTimeoutMs = (opts && opts.pageTimeoutMs) || 5000
   const preferBoxJs = !!(opts && opts.preferBoxJs)
+  const extra = String((opts && opts.extraCookie) || '').trim()
 
   const local = getStoredCookie()
   const localSig = cookieSig(local)
@@ -441,6 +456,15 @@ export async function fetchBeanAuto(opts?: {
   let boxjsAsked = false
   let partial: BeanAutoResult | null = null
   let lastErr: any = null
+  // 试过哪几串、各自为什么不行：失败时拼到错误信息里，
+  // 小组件/App 都能看到「到底是哪一串、多少字符、被拒还是超时」。
+  const triedLog: string[] = []
+  const labelOf = (c: string) =>
+    extra && cookieSig(c) === cookieSig(extra)
+      ? '输入框'
+      : localSig && cookieSig(c) === localSig
+        ? '共享域'
+        : 'BoxJs'
 
   const askBoxJs = async (ms: number): Promise<string> => {
     if (boxjsAsked) return boxjsCookie
@@ -454,6 +478,7 @@ export async function fetchBeanAuto(opts?: {
   const tryCookie = async (cookie: string): Promise<BeanAutoResult | null> => {
     if (!cookie) return null
     const sig = cookieSig(cookie)
+    const tag = `${labelOf(cookie)} ${cookie.length}字符`
     try {
       const bean = await fetchBean(cookie, { pageTimeoutMs })
       const out: BeanAutoResult = { bean, cookie, refreshed: !!localSig && sig !== localSig }
@@ -462,32 +487,98 @@ export async function fetchBeanAuto(opts?: {
         return out
       }
       // 总数拿到了、明细被拒：留作后备，继续试下一串
+      triedLog.push(`${tag} → 明细${bean.detailError}`)
       if (!partial) partial = out
       return null
     } catch (e) {
       lastErr = e
+      triedLog.push(`${tag} → ${/超时|timeout/i.test(String(e)) ? '超时' : '被拒'}`)
       if (!isCookieExpired(String(e), '')) throw e
       return null
     }
   }
 
-  // 1) 先用优先的那串：小组件用本地的（快），App 用 BoxJs 的（最新）
-  let first = preferBoxJs ? await askBoxJs(boxjsMs) : local
-  // BoxJs 没起来 / 里面没有（App 里只手动填过 Cookie）→ 退回另一串
-  if (!first) first = preferBoxJs ? local : await askBoxJs(boxjsMs + 500)
-  if (!first) throw new Error('还没拿到 Cookie')
-
-  const r1 = await tryCookie(first)
-  if (r1) return r1
-
-  // 2) 换另一串再试一次（指纹一样就不用重试了）
-  const alt = preferBoxJs ? local : await askBoxJs(boxjsMs)
-  if (alt && cookieSig(alt) !== cookieSig(first)) {
-    const r2 = await tryCookie(alt)
-    if (r2) return r2
+  // 候选队列（按指纹去重）：
+  //   输入框（用户刚粘的，最可信）→ BoxJs（Loon 刚抓的）/ 本地共享域 → 另一串
+  // 小组件没有输入框，就是「本地先试，失败再问 BoxJs」，不多花预算。
+  const queue: string[] = []
+  const push = (c: string) => {
+    const s = String(c || '').trim()
+    if (!s) return
+    const sig = cookieSig(s)
+    if (queue.some((x) => cookieSig(x) === sig)) return
+    queue.push(s)
   }
 
-  // 3) 都不完整：有总数就先显示总数（明细下次再说）
+  // 第一批：优先的那串（有输入框就用输入框，不去先等 BoxJs 那 1.5 秒）
+  if (extra) push(extra)
+  if (preferBoxJs && !extra) {
+    push(await askBoxJs(boxjsMs))
+    push(local)
+  }
+  if (!preferBoxJs) {
+    push(local)
+    if (!queue.length) push(await askBoxJs(boxjsMs + 500))
+  }
+
+  let i = 0
+  let refilled = false
+  while (true) {
+    if (i >= queue.length) {
+      // 第一批都不行，才补第二批（BoxJs + 本地），指纹重复的不会重复进队
+      if (refilled) break
+      refilled = true
+      if (!boxjsAsked) push(await askBoxJs(boxjsMs))
+      push(local)
+      if (i >= queue.length) break
+    }
+    const r = await tryCookie(queue[i])
+    i++
+    if (r) return r
+  }
+
+  // 都不完整：有总数就先显示总数（明细下次再说）
   if (partial) return partial
-  throw lastErr || new Error('Cookie 可能过期了，本地和 BoxJs 里都没有能用的')
+  const why = lastErr ? String(lastErr) : 'Cookie 可能过期了'
+  const tried = triedLog.length ? `｜试过：${triedLog.join('；')}` : '｜试过：没有可用的 Cookie'
+  throw new Error(why + tried)
+}
+
+// ---- Cookie 自检（App 里的「检查 Cookie」按钮用） ----
+//
+// 只打「用户信息」这一个接口，回答一个问题：这串 Cookie 现在到底能不能登录。
+// 为什么需要它：拉取失败时，App 以前只显示一句「拉取失败：京豆总数拉取失败：…」，
+// 分不清是「Cookie 没存进去」「Cookie 缺 pt_key」还是「Cookie 真过期了」，
+// 只能靠猜。这里把三处来源挨个试一遍，把 retcode / 长度 / 有没有 pt_key 都摆出来。
+export async function probeCookie(cookie: string, timeoutMs = 8000): Promise<string> {
+  const ck = String(cookie || '').trim()
+  if (!ck) return '没有这串'
+  if (!/(?:^|;\s*)pt_key=/.test(ck)) return `缺 pt_key（${ck.length} 字符，可能没复制全）`
+  try {
+    const res = await fetchWithTimeout(
+      INFO_URL,
+      {
+        method: 'GET',
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
+          Cookie: ck,
+        },
+      },
+      timeoutMs,
+    )
+    const text = await res.text()
+    let j: any = null
+    try {
+      j = text && text.trim() ? JSON.parse(text) : null
+    } catch (e) {
+      return `返回的不是 JSON（HTTP${res.status}）`
+    }
+    if (j && j.retcode === '0' && j.data && j.data.assetInfo) {
+      return `正常（京豆 ${j.data.assetInfo.beanNum}，${ck.length} 字符）`
+    }
+    return `被拒：retcode=${j && j.retcode}${j && j.msg ? ' ' + j.msg : ''}（${ck.length} 字符）`
+  } catch (e) {
+    return '请求失败：' + String(e).slice(0, 50)
+  }
 }

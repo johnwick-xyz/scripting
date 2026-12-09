@@ -23,6 +23,9 @@ import {
   notifyCookieExpired,
   clearCookieExpiredFlag,
   fetchBeanAuto,
+  probeCookie,
+  getStoredCookie,
+  getBoxJsCookie,
   cookieSig,
   type DayBean,
 } from './utils'
@@ -97,6 +100,8 @@ function App() {
   const [avatarLocal, setAvatarLocal] = useState<string>('')
   const [days, setDays] = useState<DayBean[]>([])
   const [status, setStatus] = useState<string>('打开 App 后自动拉取…')
+  // 「检查 Cookie」的结果，一行一处来源
+  const [diag, setDiag] = useState<string>('')
 
   // auto=true 是打开 App 时自动拉，manual（点“刷新京豆”）永远拉。
   // 自动拉只在「最近过去的那个更新点还没有数据」时拉，和小组件用同一条规则。
@@ -135,7 +140,7 @@ function App() {
       // 所以「重新抓了 Cookie，到点还是不更新」。现在两边统一走
       // utils 的 fetchBeanAuto：过期就换另一串重试，成功就把新的写回共享域，
       // 小组件下一次唤醒直接用新的。
-      const r = await fetchBeanAuto({ boxjsMs: 1500, preferBoxJs: true })
+      const r = await fetchBeanAuto({ boxjsMs: 1500, preferBoxJs: true, extraCookie: cookie })
       const bean = r.bean
       const ck = r.cookie
       const cookieSource = r.refreshed ? '新抓的 Cookie' : '本地存的 Cookie'
@@ -188,8 +193,48 @@ function App() {
       if (isCookieExpired(String(e), '')) {
         void notifyCookieExpired()
       }
-      setStatus('拉取失败：' + String(e))
+      setStatus('拉取失败：' + String(e) + '\n已自动检查三处 Cookie，结果见下面「Cookie 自检」。')
+      // 失败就不用等用户再点按钮了，直接查一遍：
+      // 输入框 / 共享域 / BoxJs 各是多少字符、能不能登录、小组件上次读到什么。
+      void checkCookies()
     }
+  }
+
+  // 三处 Cookie 挨个自检：输入框 / 共享域 / BoxJs。
+  // 拉取失败时用来分清是「没存进去」「缺 pt_key」还是「真过期了」。
+  async function checkCookies() {
+    setDiag('检查中…')
+    const rows: string[] = []
+    const input = String(cookie || '').trim()
+    const stored = getStoredCookie()
+    const fromBoxJs = await getBoxJsCookie(2000)
+    const sources = [
+      { name: '输入框', v: input },
+      { name: '共享域', v: stored },
+      { name: 'BoxJs', v: fromBoxJs },
+    ]
+    for (const s of sources) {
+      if (!s.v) {
+        rows.push(`${s.name}：没有`)
+        continue
+      }
+      rows.push(`${s.name}：${await probeCookie(s.v)}`)
+    }
+    if (input && stored) {
+      rows.push(`输入框和共享域：${cookieSig(input) === cookieSig(stored) ? '同一串' : '不是同一串'}`)
+    }
+    // 小组件是另一个进程，App 里检查通过不代表它也能读到——
+    // 这里把小组件上一次运行时自己记的「读到多少字符」摆出来对照。
+    try {
+      const seen: any = Storage.get('jdbean_widget_seen', { shared: true })
+      if (seen) {
+        rows.push(`小组件 ${seen.at || ''}：读到 Cookie ${seen.cookieLen || 0} 字符${seen.fetched ? '，拉取成功' : '，拉取失败'}`)
+        if (seen.lastErrorFull) rows.push(`小组件原因：${seen.lastErrorFull}`)
+      } else {
+        rows.push('小组件：还没有运行记录（到更新点或打开 App 后会写一条）')
+      }
+    } catch (e) {}
+    setDiag(rows.join('\n'))
   }
 
   useEffect(() => {
@@ -336,7 +381,42 @@ function App() {
             <SecureField title="粘贴京东 Cookie..." value={cookie} onChanged={setCookie} />
           </HStack>
           <Text foregroundStyle="secondaryLabel">
-            和京东价格那个小组件共用同一个 Cookie，填过一次就不用再填；也可以用 Loon 抓（Jd.lpx），Cookie 会自动写进 BoxJs。每次刷新优先用 BoxJs 里 Loon 新抓的，App 里填的只当备用。Cookie 只存在手机本地，不会上传云端，也不要提交到 GitHub。
+            和京东价格那个小组件共用同一个 Cookie，填过一次就不用再填；也可以用 Loon 抓（Jd.lpx），Cookie 会自动写进 BoxJs。每次刷新优先用输入框里这串，再试 BoxJs 里 Loon 新抓的，最后用本地存的。Cookie 只存在手机本地，不会上传云端，也不要提交到 GitHub。
+          </Text>
+          <Button
+            title="保存并验证 Cookie"
+            action={async () => {
+              const ck = String(cookie || '').trim()
+              if (!ck) {
+                setDiag('输入框是空的，先把 Cookie 粘进来')
+                return
+              }
+              setDiag('验证中…')
+              const r = await probeCookie(ck)
+              setDiag(`验证：${r}`)
+              if (!/^正常/.test(r)) {
+                // 不把验证不过的 Cookie 写进去，免得把还能用的那串覆盖掉
+                return
+              }
+              try {
+                if (!FileManager.existsSync(root)) FileManager.createDirectorySync(root, true)
+                const payload = JSON.stringify({ cookie: ck, slots: slotsText })
+                FileManager.writeAsStringSync(prefPath, payload)
+                lastSavedPref = payload
+                Storage.set('jd_cookie', ck, { shared: true })
+              } catch (e) {}
+              // 立刻让小组件用新 Cookie 重跑一次，不用等下一个更新点
+              Widget.reloadAll()
+              refresh()
+            }}
+          />
+        </Section>
+        <Section header={<Text>Cookie 自检</Text>}>
+          <Button title="检查三处 Cookie" action={() => checkCookies()} />
+          {diag ? <Text foregroundStyle="secondaryLabel">{diag}</Text> : null}
+          <Text foregroundStyle="secondaryLabel">
+            拉取失败时点一下：分别用「输入框 / 共享域 / BoxJs」里的 Cookie 各请求一次京豆总数，
+            直接看出是哪一串不行——缺 pt_key、被服务器拒（retcode），还是请求超时。
           </Text>
         </Section>
         <Section header={<Text>刷新时间</Text>}>
