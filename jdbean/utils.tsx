@@ -45,6 +45,9 @@ export function isCookieExpired(errMsg: string, detailError: string): boolean {
   if (/还没拿到 Cookie/.test(m)) return true
   if (/Cookie 可能过期/.test(m)) return true
   if (/code=[1-9]/.test(m)) return true
+  // APP 态 Cookie：换候选也没用（同一个来源抓出来的还是 APP 态），
+  // 所以按「过期」处理，让 fetchBeanAuto 别再把剩下的候选挨个试一遍。
+  if (/APP 态的 Cookie/.test(m)) return true
   return false
 }
 
@@ -191,6 +194,34 @@ function countKey(raw: string, key: string): { n: number; distinct: number } {
   return { n, distinct: vals.size }
 }
 
+// 判断这串 Cookie 是「APP 态」还是「网页态」。
+//
+// 2026-12-09 用户确认：Cookie 是从**京东 App** 抓的。这就是 me-api 一直回 1001 的根因——
+// 京东的登录态是**分端**的，`pt_key` / `pt_pin` 不能跨端共享（PC 与 APP 用的是不同密钥对）：
+//
+//   - APP 抓的 pt_key 形如 `app_openxxxxx`，和设备 ID(OAID) / IP / 会话强绑定，TTL 只有几分钟到几小时；
+//   - 网页版抓的 pt_key 形如 `AAJxxxx`，有效期 30~90 天；
+//   - `me-api.jd.com` 是**网页版 H5 接口**，压根不认 APP 态的 pt_key → 永远 retcode=1001。
+//
+// 所以「重抓一百遍还是 1001」不是巧合：只要抓的来源还是 App，结果就不会变。
+export type CookieFlavor = 'app' | 'web' | 'unknown'
+export function cookieFlavor(raw: string): { kind: CookieFlavor; why: string } {
+  const ck = normalizeCookie(String(raw || ''))
+  if (!ck) return { kind: 'unknown', why: '' }
+  const key = (ck.match(/(?:^|;\s*)pt_key=([^;]*)/) || [])[1] || ''
+  if (!key) return { kind: 'unknown', why: '没有 pt_key' }
+  const hasWskey = /(?:^|;\s*)wskey=/.test(ck)
+  // app_open 前缀是 APP 抓包最典型的特征
+  if (/^app_open/i.test(key)) {
+    return { kind: 'app', why: 'pt_key 以 app_open 开头（APP 态）' }
+  }
+  // wskey 只在京东 APP 里登录才会产生，网页版永远没有
+  if (hasWskey) return { kind: 'app', why: '带 wskey（只有京东 APP 登录才会产生）' }
+  // 网页版 pt_key 一律是 AAJ 开头
+  if (/^AAJ/i.test(key)) return { kind: 'web', why: 'pt_key 以 AAJ 开头（网页态）' }
+  return { kind: 'unknown', why: `pt_key 开头是 ${key.slice(0, 8)}…（既不是 app_open 也不是 AAJ）` }
+}
+
 export function cookieInfo(raw: string): string {
   const before = String(raw || '').trim()
   const after = normalizeCookie(before)
@@ -208,8 +239,8 @@ export function cookieInfo(raw: string): string {
   if (!pinVal) flags.push('缺 pt_pin')
   if (k.n > 1) flags.push(`pt_key 有 ${k.n} 个${k.distinct > 1 ? '不同值（只能用最后一个）' : ''}`)
   if (p.n > 1) flags.push(`pt_pin 有 ${p.n} 个${p.distinct > 1 ? '不同值' : ''}`)
-  // pt_key 正常一百多字符。太短基本是复制时被截断；带 % 说明被 URL 编码过，
-  // 这两种都会被京东判成没登录，但改法完全不同（重抓 vs 解码）。
+  // pt_key 正常七八十字符（实测样例 75 字符）。太短基本是复制时被截断；
+  // 带 % 说明被 URL 编码过——这两种都会被京东判成没登录，但改法完全不同（重抓 vs 解码）。
   if (keyVal && keyVal.length < 60) flags.push('pt_key 偏短（可能没复制全）')
   if (/%[0-9A-Fa-f]{2}/.test(keyVal)) flags.push('pt_key 含 %（可能被 URL 编码）')
   if (/%[0-9A-Fa-f]{2}/.test(pinVal)) flags.push('pt_pin 含 %（可能被 URL 编码）')
@@ -223,6 +254,11 @@ export function cookieInfo(raw: string): string {
   // pt_pin 就是账号名。把它摆出来，用户能立刻确认「这串到底是不是我的号」——
   // 抓错账号 / 抓到别人分享的那串，是「换了新 Cookie 还是 1001」的常见原因。
   if (pinVal) parts.push(`pt_pin=${pinVal}`)
+  // APP 态 / 网页态：这是「重抓一百遍还是 1001」的头号原因，必须一眼看出来
+  const fl = cookieFlavor(before)
+  if (fl.kind === 'app') parts.push('⚠️APP态 Cookie（网页版接口不认）')
+  else if (fl.kind === 'web') parts.push('网页态 Cookie')
+  else if (fl.why) parts.push(fl.why)
   if (flags.length) parts.push(flags.join('、'))
   return parts.join('，')
 }
@@ -450,18 +486,65 @@ function headerSets(cookie: string, referer: string, origin?: string): { label: 
   ]
 }
 
-// 请求「用户信息」类接口并解析 JSON，失败不抛、只带回原因，方便换下一个接口再试。
-async function loadInfo(url: string, headers: any, ms: number): Promise<{ j: any; err?: string }> {
-  const res = await fetchWithTimeout(url, { method: 'GET', headers }, ms)
-  const text = await res.text()
-  if (!text || !text.trim()) return { j: null, err: `空响应（HTTP${res.status}）` }
+// 把响应里的 Set-Cookie 抠出来（各种实现都试一遍，拿不到就返回空串）。
+//
+// 为什么值得看：京东在会话失效时会明确回 `pt_key=;` 或 `Max-Age=0` 把会话注销掉，
+// 这是**服务器亲口说「这串 pt_key 死了」**，比「基准请求也回 1001」这种推理硬得多；
+// 反过来如果它回了一串新的 pt_key，说明服务器认了并给我们续期——那直接用新的就行。
+function readSetCookie(res: any): string {
   try {
-    return { j: JSON.parse(text) }
+    const h = res && res.headers
+    if (h) {
+      if (typeof h.getSetCookie === 'function') {
+        const arr = h.getSetCookie()
+        if (arr && arr.length) return arr.join(' | ')
+      }
+      if (typeof h.get === 'function') {
+        const v = h.get('set-cookie') || h.get('Set-Cookie')
+        if (v) return String(v)
+      }
+      for (const k of Object.keys(h)) {
+        if (/^set-cookie$/i.test(k)) {
+          const v = h[k]
+          return Array.isArray(v) ? v.join(' | ') : String(v)
+        }
+      }
+    }
+    if (res && res.headersString) return String(res.headersString)
+  } catch (e) {}
+  return ''
+}
+
+// 解释 Set-Cookie 里的 pt_key：'dead'（服务器注销了）/ 'fresh'（给了新的）/ ''（没提）
+export function judgeSetCookie(raw: string): { kind: 'dead' | 'fresh' | ''; key: string } {
+  const s = String(raw || '')
+  if (!s) return { kind: '', key: '' }
+  const m = s.match(/pt_key=([^;]*)/i)
+  if (!m) return { kind: '', key: '' }
+  const v = (m[1] || '').trim()
+  if (!v || v === '""' || /max-age=0/i.test(s) || /expires=thu,\s*01 jan 1970/i.test(s)) {
+    return { kind: 'dead', key: '' }
+  }
+  return { kind: 'fresh', key: v }
+}
+
+// 请求「用户信息」类接口并解析 JSON，失败不抛、只带回原因，方便换下一个接口再试。
+async function loadInfo(
+  url: string,
+  headers: any,
+  ms: number,
+): Promise<{ j: any; err?: string; setCookie?: string }> {
+  const res = await fetchWithTimeout(url, { method: 'GET', headers }, ms)
+  const setCookie = readSetCookie(res)
+  const text = await res.text()
+  if (!text || !text.trim()) return { j: null, err: `空响应（HTTP${res.status}）`, setCookie }
+  try {
+    return { j: JSON.parse(text), setCookie }
   } catch (e) {
     // 403 Forbidden 之类的 HTML 页面从这儿进来。别把整页 HTML 塞进错误信息里，
     // 只留状态码和 <title>，不然小组件底行和 App 状态栏全被它占满。
     const title = (text.match(/<title>([^<]*)<\/title>/i) || [])[1] || ''
-    return { j: null, err: `打不开（HTTP${res.status}${title ? ' ' + title.trim() : ''}）` }
+    return { j: null, err: `打不开（HTTP${res.status}${title ? ' ' + title.trim() : ''}）`, setCookie }
   }
 }
 
@@ -492,6 +575,9 @@ async function tryInfo(
   // 每一套头都是「请求本身挂了」（超时/断网），不是服务器给了答复。
   // 这时候不能说「Cookie 不行」——网络都没通，压根没问到人。
   netFail: boolean
+  // 服务器在 Set-Cookie 里对 pt_key 说了什么：'dead' = 明确注销了，'fresh' = 给了新的
+  setCookieKind: 'dead' | 'fresh' | ''
+  freshKey: string
 }> {
   const all = headerSets(cookie, referer, origin)
   const sets = all.slice(0, Math.max(1, maxSets))
@@ -500,6 +586,8 @@ async function tryInfo(
   let fallback: any = null
   let fallbackLabel = ''
   let threw = 0
+  let setCookieKind: 'dead' | 'fresh' | '' = ''
+  let freshKey = ''
   const started = Date.now()
   // 换头重试的总预算：第一套用完整超时，后面每套给 variantMs。
   // 真实被拒（1001/403）都是几百毫秒就回来，四套头加起来也就一两秒；
@@ -509,7 +597,7 @@ async function tryInfo(
     const set = sets[i]
     if (i > 0 && Date.now() - started + 800 > budget) break
     const t = i === 0 ? ms : Math.min(ms, variantMs)
-    let r: { j: any; err?: string }
+    let r: { j: any; err?: string; setCookie?: string }
     try {
       r = await loadInfo(url, set.headers, t)
     } catch (e) {
@@ -517,7 +605,14 @@ async function tryInfo(
       notes.push(`${set.label} 请求失败`)
       continue
     }
+    const sc = judgeSetCookie(r.setCookie || '')
+    if (sc.kind === 'dead') setCookieKind = 'dead'
+    else if (sc.kind === 'fresh' && !freshKey) {
+      setCookieKind = 'fresh'
+      freshKey = sc.key
+    }
     if (!r.j) {
+      // 被挡了（403 / 非 JSON / 空响应）：这才是「请求头的问题」，换下一套头试
       notes.push(`${set.label} ${r.err}`)
       continue
     }
@@ -525,16 +620,16 @@ async function tryInfo(
     const accepted = String(j && j.retcode) === '0'
     const asset = (j && j.data && j.data.assetInfo) || (j && j.assetInfo) || null
     if (accepted && asset) {
-      return { j, ok: true, accepted: true, err: '', summary: '', used: set.label, notes, netFail: false }
+      return { j, ok: true, accepted: true, err: '', summary: '', used: set.label, notes, netFail: false, setCookieKind, freshKey }
     }
     if (accepted) {
-      // 认了但没给京豆数：这套头是对的，值得记下来，但继续试后面几套看能不能拿到数
+      // 认了但没给京豆数：服务器已经认这串了，同样是明确答复，别再换头多打请求
       if (!fallback || String(fallback.retcode) !== '0') {
         fallback = j
         fallbackLabel = set.label
       }
       notes.push(`${set.label} retcode=0 但没给京豆数`)
-      continue
+      break
     }
     if (!fallback) {
       fallback = j
@@ -543,13 +638,24 @@ async function tryInfo(
     const rcText = `retcode=${j && j.retcode == null ? '无' : j.retcode}${j && j.msg ? ' ' + j.msg : ''}`
     rejectRcs.push(rcText)
     notes.push(`${set.label} ${rcText}`)
+    // 拿到干净的 JSON 就是**服务器的最终答复**了：换请求头不会改变它。
+    //
+    // 上一版我在这里继续试剩下三套头，结果每次取数从 1 个请求变成 4 个，
+    // 4 个候选 Cookie × 4 套头 ≈ 19 个请求，小组件失败后每 10 分钟再来一轮。
+    // 而京东对同一 pt_key 的高频请求是有风控的——「并发请求过高会被当成
+    // 单设备多线程模拟机器人，直接封禁」。也就是说**多打的这些请求本身
+    // 就可能把 pt_key 打死**，越失败越打，越打越失败。
+    // 所以：被挡（403/非 JSON）才换头，服务器明确答复了就停。
+    break
   }
   const accepted = !!(fallback && String(fallback.retcode) === '0')
-  // 所有头都明确拒、且拒的理由完全一样 → 压成一句（带「几套头一致」让人放心）；
+  // 摘要：所有试过的头都是同一个 retcode 拒 → 压成一句（多套头时才补「N 套一致」）；
   // 混着 403 / 超时 / retcode 不一致 → 逐条列出来，这种才是真需要人看的。
+  // 只试了一套头时不能带「H5头」这种前缀，否则错误信息变成「me-api H5头 retcode=…」。
   let summary = notes.join(' / ')
-  if (rejectRcs.length === sets.length && new Set(rejectRcs).size === 1) {
-    summary = `${rejectRcs[0]}（${sets.length} 套请求头一致）`
+  if (rejectRcs.length > 0 && rejectRcs.length === notes.length && new Set(rejectRcs).size === 1) {
+    summary = rejectRcs[0]
+    if (rejectRcs.length > 1) summary += `（${rejectRcs.length} 套请求头一致）`
   }
   // 试过的每一套头都是「请求本身挂了」→ 这是断网/超时，不是服务器不认 Cookie
   const netFail = threw > 0 && threw === notes.length
@@ -562,6 +668,8 @@ async function tryInfo(
     used: fallbackLabel,
     notes,
     netFail,
+    setCookieKind,
+    freshKey,
   }
 }
 
@@ -662,6 +770,17 @@ export async function fetchBean(
   cookie = normalizeCookie(cookie)
   if (!cookie) throw new Error('还没拿到 Cookie：打开 App 填一次，或者用 Loon 抓一次。')
 
+  // APP 态 Cookie 直接判死刑，**一个请求都不发**：
+  // me-api 是网页版接口，压根不认 APP 态的 pt_key，发过去只会白拿一个 1001。
+  // 而同一 pt_key 的高频请求有风控——为一个注定失败的请求去烧风控额度最不值。
+  const fl = cookieFlavor(cookie)
+  if (fl.kind === 'app') {
+    throw new Error(
+      `这串是 APP 态的 Cookie（${fl.why}），而京豆接口是网页版接口，两边登录态不通用 → 重抓也没用。` +
+        `请用网页版抓：Safari 打开 m.jd.com 扫码登录，取 pt_key（以 AAJ 开头，有效期 30~90 天）。`,
+    )
+  }
+
   // 以前这里只发一套「Safari UA + Origin: home.m.jd.com」的头，被 WAF 挡了也不知道。
   // 现在几套头轮试：哪套能过就用哪套，错误信息里写清每套各自的结果。
   const first = await tryInfo(
@@ -676,6 +795,29 @@ export async function fetchBean(
   let info = first.j
   let altNote = ''
   const okInfo = (x: any) => !!(x && String(x.retcode) === '0' && x.data && x.data.assetInfo)
+
+  // 京东在 Set-Cookie 里回了一串**新的 pt_key**：说明它认了这次会话并给我们续期，
+  // 那就用新的再问一次——这种情况重抓是白费劲，服务器已经给了。
+  let freshNote = ''
+  if (!okInfo(info) && first.freshKey) {
+    const pin = (cookie.match(/(?:^|;\s*)pt_pin=([^;]*)/) || [])[1] || ''
+    const next = `pt_key=${first.freshKey}` + (pin ? `; pt_pin=${pin}` : '')
+    if (next !== cookie) {
+      const retry = await tryInfo(
+        INFO_URL,
+        next,
+        infoTimeoutMs,
+        'https://home.m.jd.com/',
+        'https://home.m.jd.com',
+        1,
+        variantMs,
+      )
+      if (okInfo(retry.j)) {
+        info = retry.j
+        freshNote = '（用的是京东在 Set-Cookie 里续期的那串新 pt_key）'
+      }
+    }
+  }
 
   // me-api 不认这串时，拿 wq.jd.com 那个老接口再问一次：能拿到就照用（兜底），
   // 拿不到就把两个接口的结论一起写进错误信息，别让用户继续猜。
@@ -718,14 +860,24 @@ export async function fetchBean(
     if (first.netFail && !(info && String(info.retcode) === '0')) {
       throw new Error('请求超时：京东接口连不上（' + first.summary + '）')
     }
-    // 摘要优先：四套头都被同一个 retcode 拒 → 一句话说完；
+    // 摘要优先：所有头都被同一个 retcode 拒 → 一句话说完；
     // 混着 403/超时 → 逐条列。旧代码在这里把整页 HTML 都塞进错误里，刷屏又没信息量。
     const meNote = first.accepted
       ? `me-api 认这串但没给京豆数（${first.summary}）`
       : `me-api ${first.summary}`
+    // Set-Cookie 是**服务器亲口说的**，比任何推理都硬：
+    //   dead  → 京东明确把这串会话注销了，重抓是唯一出路
+    //   fresh → 服务器认了并给了新的 pt_key，那是我们该用的那串
+    const scNote =
+      first.setCookieKind === 'dead'
+        ? '；京东在 Set-Cookie 里把 pt_key 注销了（服务器亲口说它失效了），必须重新抓'
+        : first.setCookieKind === 'fresh'
+          ? '；京东在 Set-Cookie 里回了一串新的 pt_key（服务器认了并续期），用它再试一次'
+          : ''
     throw new Error(
       '京豆总数拉取失败：' +
         meNote +
+        scNote +
         altNote +
         '。注意：京豆接口必须登录才能拉，和价格那个不一样，价格不用 Cookie 也能拉。',
     )
@@ -802,7 +954,14 @@ export async function fetchBean(
     page++
   }
 
-  return { total, nickname, avatarUrl, days, detailError, detailDebug }
+  return {
+    total,
+    nickname,
+    avatarUrl,
+    days,
+    detailError,
+    detailDebug: freshNote ? freshNote + (detailDebug ? '；' + detailDebug : '') : detailDebug,
+  }
 }
 
 // 带「过期自动换新 Cookie 重试」的取数。
@@ -992,6 +1151,8 @@ type ProbeResult = {
   used?: string
   // 每一套头都是请求本身挂了（超时/断网）——这时候不该去讨论 Cookie
   netFail?: boolean
+  // 京东在 Set-Cookie 里对 pt_key 的表态：'dead' = 明确注销，'fresh' = 给了新的
+  setCookie?: 'dead' | 'fresh' | ''
 }
 
 // 把 tryInfo 的结果翻译成探测结论。
@@ -1004,16 +1165,19 @@ function toProbe(r: {
   summary: string
   used: string
   netFail: boolean
+  setCookieKind: 'dead' | 'fresh' | ''
+  freshKey: string
 }): ProbeResult {
+  const sc = r.setCookieKind
   if (r.ok) {
     const j = r.j
     const asset = (j && j.data && j.data.assetInfo) || (j && j.assetInfo) || {}
-    return { ok: true, accepted: true, rc: '0', body: asset, used: r.used }
+    return { ok: true, accepted: true, rc: '0', body: asset, used: r.used, setCookie: sc }
   }
-  if (r.accepted) return { ok: false, accepted: true, rc: '0', body: {}, used: r.used }
-  if (r.j) return { ok: false, accepted: false, rc: r.j.retcode, msg: r.j.msg, note: r.summary }
+  if (r.accepted) return { ok: false, accepted: true, rc: '0', body: {}, used: r.used, setCookie: sc }
+  if (r.j) return { ok: false, accepted: false, rc: r.j.retcode, msg: r.j.msg, note: r.summary, setCookie: sc }
   // 一套头都没拿到 JSON：403 之类。这是「没法判断」，note 里带每套头各自的原因
-  return { ok: false, note: r.summary, netFail: r.netFail }
+  return { ok: false, note: r.summary, netFail: r.netFail, setCookie: sc }
 }
 
 export async function probeCookie(cookie: string, timeoutMs = 8000): Promise<string> {
@@ -1026,6 +1190,18 @@ export async function probeCookie(cookie: string, timeoutMs = 8000): Promise<str
     return `缺 pt_key（${info}，可能没复制全）`
   }
   const tag = raw.length === ck.length ? `${ck.length} 字符` : info
+  // **APP 态 Cookie 是「重抓一百遍还是 1001」的头号原因，而且不用联网就能判定**，
+  // 所以放在所有网络请求之前：me-api 是网页版 H5 接口，压根不认 APP 态的 pt_key。
+  // 这种情况下去打探测、基准请求、备用接口全是白费——不是 Cookie 死了，是端不匹配，
+  // 而且白打的请求还会烧掉同一 pt_key 的风控额度。
+  const fl = cookieFlavor(raw)
+  if (fl.kind === 'app') {
+    return (
+      `⚠️ 这是 APP 态的 Cookie（${fl.why}），而京豆接口 me-api 是**网页版**接口，两边的登录态不通用` +
+      ` → 就算重抓一百遍也还是 1001。改法：用**网页版**抓（Safari 打开 m.jd.com 扫码登录 → 取 pt_key），` +
+      `那种 pt_key 以 AAJ 开头、有效期 30~90 天。（${tag}）`
+    )
+  }
   try {
     // 每处来源都试 3 套头（H5/App/PC），哪套能过就用哪套
     const r = toProbe(await tryInfo(INFO_URL, ck, timeoutMs, 'https://home.m.jd.com/', 'https://home.m.jd.com', 3))
@@ -1040,6 +1216,16 @@ export async function probeCookie(cookie: string, timeoutMs = 8000): Promise<str
     if (slim && slim !== ck) {
       const r2 = toProbe(await tryInfo(INFO_URL, slim, timeoutMs, 'https://home.m.jd.com/', 'https://home.m.jd.com', 3))
       if (r2.ok) return `正常（京豆 ${r2.body.beanNum}，${tag}，但只认精简版：整串里有干扰字段）`
+    }
+
+    // **Set-Cookie 是服务器亲口说的，比下面那一堆推理都硬**，所以先看它：
+    //   dead  → 京东明确把 pt_key 注销了。不用再打基准请求和备用接口（省请求、也省风控额度）
+    //   fresh → 服务器认了并续期了一串新的 pt_key，那这串 Cookie 其实没死
+    if (r.setCookie === 'dead') {
+      return `pt_key 已被京东注销：服务器在 Set-Cookie 里明确清掉了 pt_key（${tag}）→ 这串确实失效了，必须重新抓（这是服务器亲口说的，不是推测）`
+    }
+    if (r.setCookie === 'fresh') {
+      return `pt_key 被京东续期了：服务器在 Set-Cookie 里回了一串新的 pt_key（${tag}）→ 这串没死，点一次「刷新京豆」让它用新的再试`
     }
 
     // 到了这里只知道「me-api 不认这串」。要下「Cookie 失效」的结论，

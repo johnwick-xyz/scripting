@@ -68,6 +68,11 @@ interface BeanData {
   // 同一个更新点失败了几次，够 FAIL_MAX_PER_SLOT 就等下一个更新点。
   failCount?: number
   failSlotTs?: string
+  // 京东在 Set-Cookie 里明确注销了 pt_key（确定死了）。
+  // 这种情况下不再重试：反复打同一串死 Cookie 不会让它活过来，
+  // 而同一 pt_key 的高频请求有风控，继续打反而可能连带影响下次新抓的那串。
+  // 用户换了 Cookie（指纹变了）之后会照常立刻重试。
+  cookieDead?: boolean
   // 上次用哪串 Cookie 拉的（指纹）。用户重新抓了 Cookie，指纹一变，
   // 就不用再等 5 分钟/下一个更新点，下一次唤醒立刻重试。
   cookieSig?: string
@@ -500,6 +505,9 @@ function shouldFetch(
   const updatedTs = cached.updatedTs || 0
   if (updatedTs >= slotTs) return false
   if (cookieChanged) return true
+  // 京东已经明确注销了这串 pt_key：重试只会反复打同一串死 Cookie，
+  // 而高频请求本身有风控，可能连带影响用户下次新抓的那串。等换了 Cookie 再来。
+  if (cached.cookieDead) return false
   return sinceTry > MIN_RETRY_GAP_MS && failInSlot < FAIL_MAX_PER_SLOT
 }
 
@@ -614,6 +622,12 @@ function shouldFetch(
         cached.lastError = failError
         // 完整原因留给 App 的诊断区看（底行放不下）
         cached.lastErrorFull = msg.slice(0, 200)
+        // 两种「确定没救了」的情况都不该再重试：
+        //   1) 京东在 Set-Cookie 里明确注销了 pt_key
+        //   2) 这串是 APP 态 Cookie，网页版接口压根不认——重抓同一来源还是 APP 态
+        // 反复打同一串死 Cookie 不会让它活过来，而同一 pt_key 的高频请求有风控，
+        // 继续打反而可能连带影响用户下次新抓的那串。
+        cached.cookieDead = /Set-Cookie 里把 pt_key 注销|APP 态的 Cookie/.test(msg)
         try {
           saveCache(cached)
         } catch (e2) {}

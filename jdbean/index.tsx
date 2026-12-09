@@ -29,6 +29,7 @@ import {
   cookieSig,
   normalizeCookie,
   cookieInfo,
+  cookieFlavor,
   echoHeader,
   type DayBean,
 } from './utils'
@@ -312,6 +313,11 @@ function App() {
       { name: '共享域', v: stored },
       { name: 'BoxJs', v: fromBoxJs },
     ]
+    // 三处经常是**同一串**（用户截图里输入框和 BoxJs 都是 2875 字符）。
+    // 同一串只探一次：京东对同一 pt_key 的高频请求有风控，
+    // 「并发请求过高会被当成单设备多线程模拟机器人，直接封禁」——
+    // 自检本来是帮忙的，不能因为多打几次请求把 pt_key 打死。
+    const probeCache = new Map<string, string>()
     for (const s of sources) {
       if (!s.v) {
         rows.push(`${s.name}：没有`)
@@ -319,7 +325,15 @@ function App() {
       }
       // 先报「这串长什么样」（多少字符、整理掉多少、有没有重复 pt_key），
       // 再报「能不能登录」。分开看才知道是格式问题还是真过期。
-      rows.push(`${s.name}：${cookieInfo(s.v)}｜${await probeCookie(s.v)}`)
+      const sig = cookieSig(s.v)
+      let verdict = probeCache.get(sig)
+      if (verdict == null) {
+        verdict = await probeCookie(s.v)
+        probeCache.set(sig, verdict)
+      } else {
+        verdict = `${verdict}（和上面同一串，不重复探测）`
+      }
+      rows.push(`${s.name}：${cookieInfo(s.v)}｜${verdict}`)
     }
     if (input && stored) {
       rows.push(`输入框和共享域：${cookieSig(input) === cookieSig(stored) ? '同一串' : '不是同一串'}`)
@@ -330,6 +344,23 @@ function App() {
       rows.push(`输入框和 BoxJs：${cookieSig(input) === cookieSig(fromBoxJs) ? '同一串（不是新抓的）' : '不是同一串'}`)
     }
     rows.push(`输入框的值来自：${cookieOrigin}`)
+
+    // APP 态 / 网页态：这是「重抓一百遍还是 1001」的头号原因，单独拎出来放最前面。
+    // 用户 2026-12-09 确认 Cookie 是从京东 App 抓的——而京豆接口是网页版接口，
+    // 两边登录态不通用。这种情况下面所有探测都是白打，先把结论摆出来。
+    const flavor = cookieFlavor(input || stored || fromBoxJs)
+    if (flavor.kind === 'app') {
+      rows.push(
+        `⚠️ 根因：这是 APP 态的 Cookie（${flavor.why}）。京豆接口是网页版接口，` +
+          `两边登录态不通用，所以重抓多少次都是 1001。\n` +
+          `改法：Safari 打开 m.jd.com → 扫码登录 → 取 pt_key（以 AAJ 开头，有效期 30~90 天）。`,
+      )
+    } else if (flavor.kind === 'web') {
+      rows.push('Cookie 形态：网页态（AAJ 开头），京豆接口认这种')
+    } else if (flavor.why) {
+      rows.push(`Cookie 形态：认不出（${flavor.why}）`)
+    }
+
     // 本地存储到底能不能写——「共享域：没有」+「小组件读到 0 字符」时，
     // 十有八九是这里出了问题，以前被 try/catch 吞掉了。
     rows.push(...storageReport())
