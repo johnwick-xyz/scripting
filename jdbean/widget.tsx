@@ -627,7 +627,7 @@ function shouldFetch(
         //   2) 这串是 APP 态 Cookie，网页版接口压根不认——重抓同一来源还是 APP 态
         // 反复打同一串死 Cookie 不会让它活过来，而同一 pt_key 的高频请求有风控，
         // 继续打反而可能连带影响用户下次新抓的那串。
-        cached.cookieDead = /Set-Cookie 里把 pt_key 注销|APP 态的 Cookie/.test(msg)
+        cached.cookieDead = /Set-Cookie 里把 pt_key 注销/.test(msg)
         try {
           saveCache(cached)
         } catch (e2) {}

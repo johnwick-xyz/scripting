@@ -345,18 +345,14 @@ function App() {
     }
     rows.push(`输入框的值来自：${cookieOrigin}`)
 
-    // APP 态 / 网页态：这是「重抓一百遍还是 1001」的头号原因，单独拎出来放最前面。
-    // 用户 2026-12-09 确认 Cookie 是从京东 App 抓的——而京豆接口是网页版接口，
-    // 两边登录态不通用。这种情况下面所有探测都是白打，先把结论摆出来。
+    // Cookie 形态：只影响「先试哪个端点」，不是能不能用的判据。
+    // 补丁九纠正了补丁八的错判：APP 态 Cookie 是能用的（青龙脚本全靠它），
+    // 之前失败是因为请求没带 sceneval=2（APP 场景标记），不是「登录态分端」。
     const flavor = cookieFlavor(input || stored || fromBoxJs)
     if (flavor.kind === 'app') {
-      rows.push(
-        `⚠️ 根因：这是 APP 态的 Cookie（${flavor.why}）。京豆接口是网页版接口，` +
-          `两边登录态不通用，所以重抓多少次都是 1001。\n` +
-          `改法：Safari 打开 m.jd.com → 扫码登录 → 取 pt_key（以 AAJ 开头，有效期 30~90 天）。`,
-      )
+      rows.push(`Cookie 形态：APP 态（${flavor.why}）→ 会先试带 sceneval=2 的 APP 场景接口`)
     } else if (flavor.kind === 'web') {
-      rows.push('Cookie 形态：网页态（AAJ 开头），京豆接口认这种')
+      rows.push('Cookie 形态：网页态（AAJ 开头）→ 先试普通接口')
     } else if (flavor.why) {
       rows.push(`Cookie 形态：认不出（${flavor.why}）`)
     }

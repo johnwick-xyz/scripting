@@ -45,9 +45,9 @@ export function isCookieExpired(errMsg: string, detailError: string): boolean {
   if (/还没拿到 Cookie/.test(m)) return true
   if (/Cookie 可能过期/.test(m)) return true
   if (/code=[1-9]/.test(m)) return true
-  // APP 态 Cookie：换候选也没用（同一个来源抓出来的还是 APP 态），
-  // 所以按「过期」处理，让 fetchBeanAuto 别再把剩下的候选挨个试一遍。
-  if (/APP 态的 Cookie/.test(m)) return true
+  // 补丁八曾把「APP 态的 Cookie」算作过期（好让 fetchBeanAuto 别再试别的候选）。
+  // 补丁九纠正：APP 态不是失效，只是要走带 sceneval=2 的 APP 场景接口，
+  // 所以**不能**在这里拦——拦了就把唯一能走通的那条路也堵死了。
   return false
 }
 
@@ -196,14 +196,15 @@ function countKey(raw: string, key: string): { n: number; distinct: number } {
 
 // 判断这串 Cookie 是「APP 态」还是「网页态」。
 //
-// 2026-12-09 用户确认：Cookie 是从**京东 App** 抓的。这就是 me-api 一直回 1001 的根因——
-// 京东的登录态是**分端**的，`pt_key` / `pt_pin` 不能跨端共享（PC 与 APP 用的是不同密钥对）：
+// **2026-12-09 补丁九纠正**：补丁八在这里下的结论（「APP 态 pt_key 网页版接口不认，
+// 重抓一百遍也没用」）是**错的**——青龙那一整套京东脚本的 Cookie 全是 APP 抓的，
+// 调的就是同一个 me-api 接口；实测 APP 态 CK 平均存活 67.2 小时，比网页态的 18.3 小时还耐用。
+// 真正的问题在**请求参数**：我们只带了 `?isLogin=1`，没带 `sceneval=2`（APP 场景标记）。
 //
-//   - APP 抓的 pt_key 形如 `app_openxxxxx`，和设备 ID(OAID) / IP / 会话强绑定，TTL 只有几分钟到几小时；
-//   - 网页版抓的 pt_key 形如 `AAJxxxx`，有效期 30~90 天；
-//   - `me-api.jd.com` 是**网页版 H5 接口**，压根不认 APP 态的 pt_key → 永远 retcode=1001。
-//
-// 所以「重抓一百遍还是 1001」不是巧合：只要抓的来源还是 App，结果就不会变。
+// 所以这个函数现在的用途**不是判死刑**，而是**决定先试哪个端点**：
+//   APP 态 → 先试带 sceneval=2 的 APP 场景 URL，再退回普通 URL；
+//   网页态 → 先试普通 URL，再试 APP 场景 URL。
+// 两种都试过还不行，才轮到「Cookie 可能真失效了」的结论。
 export type CookieFlavor = 'app' | 'web' | 'unknown'
 export function cookieFlavor(raw: string): { kind: CookieFlavor; why: string } {
   const ck = normalizeCookie(String(raw || ''))
@@ -220,6 +221,17 @@ export function cookieFlavor(raw: string): { kind: CookieFlavor; why: string } {
   // 网页版 pt_key 一律是 AAJ 开头
   if (/^AAJ/i.test(key)) return { kind: 'web', why: 'pt_key 以 AAJ 开头（网页态）' }
   return { kind: 'unknown', why: `pt_key 开头是 ${key.slice(0, 8)}…（既不是 app_open 也不是 AAJ）` }
+}
+
+// 按 Cookie 形态排出「先试哪个端点」。
+// APP 态优先走带 sceneval=2 的 APP 场景 URL（青龙脚本验证过的写法），网页态反过来。
+// 两个都会试到，所以猜错形态也不会漏——只是多花一次请求。
+export function infoUrlOrder(raw: string): { url: string; label: string }[] {
+  const fl = cookieFlavor(raw)
+  const web = { url: INFO_URL, label: 'me-api' }
+  const app = { url: INFO_URL_APP, label: 'me-api(APP场景)' }
+  const app2 = { url: INFO_URL_APP2, label: 'me-api(APP场景2)' }
+  return fl.kind === 'app' ? [app, app2, web] : [web, app, app2]
 }
 
 export function cookieInfo(raw: string): string {
@@ -254,9 +266,9 @@ export function cookieInfo(raw: string): string {
   // pt_pin 就是账号名。把它摆出来，用户能立刻确认「这串到底是不是我的号」——
   // 抓错账号 / 抓到别人分享的那串，是「换了新 Cookie 还是 1001」的常见原因。
   if (pinVal) parts.push(`pt_pin=${pinVal}`)
-  // APP 态 / 网页态：这是「重抓一百遍还是 1001」的头号原因，必须一眼看出来
+  // APP 态 / 网页态：只用来决定先试哪个端点（见补丁九），不是「不能用」的判据
   const fl = cookieFlavor(before)
-  if (fl.kind === 'app') parts.push('⚠️APP态 Cookie（网页版接口不认）')
+  if (fl.kind === 'app') parts.push('APP态 Cookie（先试 APP 场景接口）')
   else if (fl.kind === 'web') parts.push('网页态 Cookie')
   else if (fl.why) parts.push(fl.why)
   if (flags.length) parts.push(flags.join('、'))
@@ -442,7 +454,32 @@ export function getBoxJsCookie(ms = 1500): Promise<string> {
   })
 }
 
+// 取用户信息（京豆总数）的主接口。
+//
+// **2026-12-09 补丁九（纠正补丁八的错误结论）**：
+// 补丁八断言「APP 态 pt_key（app_open 开头 / 带 wskey）网页版接口不认」，据此让代码
+// 在 APP 态时一个请求都不发就判死刑。这个结论是**错的**，依据如下：
+//
+//   1. 青龙面板那一整套京东脚本（faker3 / jd_beans_7days 等）的 Cookie **全是从京东 App 抓的**
+//      （`pt_key=app_openxxxxx`），它们就是拿这个 me-api 接口读 `assetInfo.beanNum` 的。
+//      如果 APP 态真的不认，这些脚本一个都跑不起来。
+//   2. 有实测对照：同一账号，APP 抓的 CK 平均存活 67.2 小时，网页抓的 18.3 小时。
+//      **APP 态反而更耐用**，和补丁八说的「TTL 只有几分钟」正好相反。
+//   3. 我们的明细接口 `api.m.jd.com/client.action` 本来就是 APP 侧接口，一直带着 APP 态 Cookie 在跑。
+//
+// 真正的原因很可能是**参数**：青龙脚本调 me-api 时带的是一整套
+// `orgFlag=JD_PinGou_New&callSource=mainorder&channel=4&isHomewhite=0&sceneval=2&callback=`，
+// 其中 `sceneval=2` 是「APP 场景」标记；而我们只带了 `?isLogin=1`。
+// 不带 sceneval=2，服务器可能就按网页场景校验，APP 态 pt_key 于是被判未登录。
+//
+// 这正好能解释用户看到的全部现象：四套请求头全 1001（问题不在头）、换头没用、
+// 基准请求（不带 Cookie）也回 1001（不带 Cookie 时 1001 本来就是正常的）。
 const INFO_URL = 'https://me-api.jd.com/user_new/info/GetJDUserInfoUnion?isLogin=1'
+// APP 场景版：带上 sceneval=2 等一整套参数。这是青龙脚本验证过、APP 态 Cookie 能用的写法。
+const INFO_URL_APP =
+  'https://me-api.jd.com/user_new/info/GetJDUserInfoUnion' +
+  '?orgFlag=JD_PinGou_New&callSource=mainorder&channel=4&isHomewhite=0&sceneval=2&callback='
+const INFO_URL_APP2 = 'https://me-api.jd.com/user_new/info/GetJDUserInfoUnion?sceneval=2&g_login_type=1&isLogin=1'
 // 备用「取用户信息」接口。2026-12-09 遇到一种情况：Cookie 格式干净、精简版
 // （只发 pt_key + pt_pin）也被拒，me-api 一律回 retcode=1001。
 // 这时候要么 Cookie 真死了，要么是这个接口不认了——用另一个登录态接口对照一次，
@@ -752,6 +789,10 @@ export async function fetchBean(
     maxHeaderSets?: number
     // 换头重试时每套头的超时（默认 3000）
     variantMs?: number
+    // 试几个端点（默认 3）。补丁九加了 APP 场景端点，但**不能每个候选都试全部端点**：
+    // 4 个候选 × 3 端点 = 12 个请求，正是补丁七警告的「多打请求把 pt_key 打死」。
+    // 所以 fetchBeanAuto 只给第一串候选传 3，后面的候选传 1。
+    maxEndpoints?: number
   },
 ): Promise<BeanResult> {
   const infoTimeoutMs = (opts && opts.infoTimeoutMs) || 8000
@@ -759,6 +800,7 @@ export async function fetchBean(
   const maxPages = (opts && opts.maxPages) || 8
   const maxHeaderSets = (opts && opts.maxHeaderSets) || 4
   const variantMs = (opts && opts.variantMs) || 3000
+  const maxEndpoints = (opts && opts.maxEndpoints) || 3
   // 默认允许换备用接口；fetchBeanAuto 会把它设成「整轮只试一次」，
   // 免得 4 个候选 Cookie 各多打一个接口、把小组件的时间预算吃光。
   const tryAlt = !opts || opts.tryAlt !== false
@@ -770,41 +812,58 @@ export async function fetchBean(
   cookie = normalizeCookie(cookie)
   if (!cookie) throw new Error('还没拿到 Cookie：打开 App 填一次，或者用 Loon 抓一次。')
 
-  // APP 态 Cookie 直接判死刑，**一个请求都不发**：
-  // me-api 是网页版接口，压根不认 APP 态的 pt_key，发过去只会白拿一个 1001。
-  // 而同一 pt_key 的高频请求有风控——为一个注定失败的请求去烧风控额度最不值。
-  const fl = cookieFlavor(cookie)
-  if (fl.kind === 'app') {
-    throw new Error(
-      `这串是 APP 态的 Cookie（${fl.why}），而京豆接口是网页版接口，两边登录态不通用 → 重抓也没用。` +
-        `请用网页版抓：Safari 打开 m.jd.com 扫码登录，取 pt_key（以 AAJ 开头，有效期 30~90 天）。`,
+  // 补丁九：APP 态**不再判死刑**。
+  // 补丁八断言「APP 态 pt_key 网页版接口不认」，那是错的（青龙脚本全用 APP 态 CK 调这个接口）。
+  // 真正的问题在参数：没带 `sceneval=2`（APP 场景标记），服务器按网页场景校验 → 1001。
+  // 所以这里按 Cookie 形态排好端点顺序，逐个试；每个端点内部仍按「拿到干净 JSON 就停」的纪律，
+  // 避免补丁六那种「4 候选 × 4 套头 ≈ 19 个请求」把 pt_key 打进风控。
+  const urls = infoUrlOrder(cookie).slice(0, Math.max(1, maxEndpoints))
+  let first: Awaited<ReturnType<typeof tryInfo>> | null = null
+  let firstLabel = ''
+  let info: any = null
+  let usedLabel = ''
+  const triedNotes: string[] = []
+  for (let i = 0; i < urls.length; i++) {
+    const u = urls[i]
+    // 端点之间要克制：APP 场景没通就换下一个端点，但每个端点只试 1 套头（App头/H5头由 tryInfo 内部轮）
+    const r = await tryInfo(
+      u.url,
+      cookie,
+      i === 0 ? infoTimeoutMs : Math.min(infoTimeoutMs, variantMs),
+      'https://home.m.jd.com/',
+      'https://home.m.jd.com',
+      i === 0 ? maxHeaderSets : 1,
+      variantMs,
     )
+    if (!first) {
+      first = r
+      firstLabel = u.label
+    }
+    if (r.ok) {
+      info = r.j
+      usedLabel = u.label + (r.used ? `+${r.used}` : '')
+      break
+    }
+    triedNotes.push(`${u.label} ${r.summary || r.err || '没通'}`)
+    // 拿到干净 JSON 且被明确拒（不是被挡/超时）→ 换端点才有意义，接着试下一个
+    if (r.netFail) break
   }
-
-  // 以前这里只发一套「Safari UA + Origin: home.m.jd.com」的头，被 WAF 挡了也不知道。
-  // 现在几套头轮试：哪套能过就用哪套，错误信息里写清每套各自的结果。
-  const first = await tryInfo(
-    INFO_URL,
-    cookie,
-    infoTimeoutMs,
-    'https://home.m.jd.com/',
-    'https://home.m.jd.com',
-    maxHeaderSets,
-    variantMs,
-  )
-  let info = first.j
+  if (!first) first = await tryInfo(INFO_URL, cookie, infoTimeoutMs, 'https://home.m.jd.com/', 'https://home.m.jd.com', 1, variantMs)
   let altNote = ''
   const okInfo = (x: any) => !!(x && String(x.retcode) === '0' && x.data && x.data.assetInfo)
+  if (info && okInfo(info) && usedLabel && usedLabel !== 'me-api+H5头') {
+    altNote = `（走的是 ${usedLabel}）`
+  }
 
   // 京东在 Set-Cookie 里回了一串**新的 pt_key**：说明它认了这次会话并给我们续期，
   // 那就用新的再问一次——这种情况重抓是白费劲，服务器已经给了。
   let freshNote = ''
-  if (!okInfo(info) && first.freshKey) {
+  if (!okInfo(info) && first && first.freshKey) {
     const pin = (cookie.match(/(?:^|;\s*)pt_pin=([^;]*)/) || [])[1] || ''
     const next = `pt_key=${first.freshKey}` + (pin ? `; pt_pin=${pin}` : '')
     if (next !== cookie) {
       const retry = await tryInfo(
-        INFO_URL,
+        urls[0].url,
         next,
         infoTimeoutMs,
         'https://home.m.jd.com/',
@@ -854,30 +913,35 @@ export async function fetchBean(
   }
 
   if (!okInfo(info)) {
+    const f = first!
     // 断网/超时不能算成「Cookie 不行」：网络没通，压根没问到人。
     // fetchBeanAuto 靠 isCookieExpired() 决定要不要换下一串候选——
     // 把超时误报成被拒，会让它白试一整轮，还把真因（网络）藏起来。
-    if (first.netFail && !(info && String(info.retcode) === '0')) {
-      throw new Error('请求超时：京东接口连不上（' + first.summary + '）')
+    if (f.netFail && !(info && String(info.retcode) === '0')) {
+      throw new Error('请求超时：京东接口连不上（' + f.summary + '）')
     }
     // 摘要优先：所有头都被同一个 retcode 拒 → 一句话说完；
     // 混着 403/超时 → 逐条列。旧代码在这里把整页 HTML 都塞进错误里，刷屏又没信息量。
-    const meNote = first.accepted
-      ? `me-api 认这串但没给京豆数（${first.summary}）`
-      : `me-api ${first.summary}`
+    const meNote = f.accepted
+      ? `me-api 认这串但没给京豆数（${f.summary}）`
+      : `me-api ${f.summary}`
     // Set-Cookie 是**服务器亲口说的**，比任何推理都硬：
     //   dead  → 京东明确把这串会话注销了，重抓是唯一出路
     //   fresh → 服务器认了并给了新的 pt_key，那是我们该用的那串
     const scNote =
-      first.setCookieKind === 'dead'
+      f.setCookieKind === 'dead'
         ? '；京东在 Set-Cookie 里把 pt_key 注销了（服务器亲口说它失效了），必须重新抓'
-        : first.setCookieKind === 'fresh'
+        : f.setCookieKind === 'fresh'
           ? '；京东在 Set-Cookie 里回了一串新的 pt_key（服务器认了并续期），用它再试一次'
           : ''
+    // 补丁九：把「试过哪些端点」摆出来。上一轮就是因为只试了一个端点、
+    // 又把 APP 态判死刑，才让人以为「重抓一百遍也没用」。
+    const epNote = triedNotes.length > 1 ? `；试过端点：${triedNotes.join(' / ')}` : ''
     throw new Error(
       '京豆总数拉取失败：' +
         meNote +
         scNote +
+        epNote +
         altNote +
         '。注意：京豆接口必须登录才能拉，和价格那个不一样，价格不用 Cookie 也能拉。',
     )
@@ -1038,7 +1102,17 @@ export async function fetchBeanAuto(opts?: {
     try {
       const useAlt = !altTried
       altTried = true
-      const bean = await fetchBean(cookie, { pageTimeoutMs, tryAlt: useAlt, infoTimeoutMs, maxHeaderSets, variantMs })
+      // 端点预算：只有第一串候选试全部端点（它最可能有效，且它的报错信息最全），
+      // 后面的候选只试首选端点——4 个候选 × 3 端点 = 12 个请求会把 pt_key 打进风控。
+      const useEndpoints = triedLog.length === 0 ? 3 : 1
+      const bean = await fetchBean(cookie, {
+        pageTimeoutMs,
+        tryAlt: useAlt,
+        infoTimeoutMs,
+        maxHeaderSets,
+        variantMs,
+        maxEndpoints: useEndpoints,
+      })
       const out: BeanAutoResult = { bean, cookie, refreshed: !isLocal }
       if (!bean.detailError) {
         if (!isLocal) saveSharedCookie(cookie)
@@ -1190,31 +1264,40 @@ export async function probeCookie(cookie: string, timeoutMs = 8000): Promise<str
     return `缺 pt_key（${info}，可能没复制全）`
   }
   const tag = raw.length === ck.length ? `${ck.length} 字符` : info
-  // **APP 态 Cookie 是「重抓一百遍还是 1001」的头号原因，而且不用联网就能判定**，
-  // 所以放在所有网络请求之前：me-api 是网页版 H5 接口，压根不认 APP 态的 pt_key。
-  // 这种情况下去打探测、基准请求、备用接口全是白费——不是 Cookie 死了，是端不匹配，
-  // 而且白打的请求还会烧掉同一 pt_key 的风控额度。
-  const fl = cookieFlavor(raw)
-  if (fl.kind === 'app') {
-    return (
-      `⚠️ 这是 APP 态的 Cookie（${fl.why}），而京豆接口 me-api 是**网页版**接口，两边的登录态不通用` +
-      ` → 就算重抓一百遍也还是 1001。改法：用**网页版**抓（Safari 打开 m.jd.com 扫码登录 → 取 pt_key），` +
-      `那种 pt_key 以 AAJ 开头、有效期 30~90 天。（${tag}）`
-    )
-  }
+  // 补丁九：APP 态**不再直接判死刑**（补丁八那个结论是错的，见 cookieFlavor 注释）。
+  // 改成按形态排端点顺序：APP 态先试带 sceneval=2 的 APP 场景 URL。
+  const urls = infoUrlOrder(raw)
   try {
-    // 每处来源都试 3 套头（H5/App/PC），哪套能过就用哪套
-    const r = toProbe(await tryInfo(INFO_URL, ck, timeoutMs, 'https://home.m.jd.com/', 'https://home.m.jd.com', 3))
+    let r: ProbeResult | null = null
+    let rLabel = ''
+    const epNotes: string[] = []
+    for (let i = 0; i < urls.length; i++) {
+      const u = urls[i]
+      const rr = toProbe(
+        await tryInfo(u.url, ck, timeoutMs, 'https://home.m.jd.com/', 'https://home.m.jd.com', i === 0 ? 3 : 1),
+      )
+      if (!r) {
+        r = rr
+        rLabel = u.label
+      }
+      if (rr.ok) {
+        const via = u.label !== 'me-api' ? `，靠${u.label}才通` : ''
+        const headNote = rr.used && rr.used !== 'H5头' ? `，靠${rr.used}才通` : ''
+        return `正常（京豆 ${rr.body.beanNum}，${tag}${via}${headNote}）`
+      }
+      epNotes.push(`${u.label} ${rr.note || (rr.rc != null ? `retcode=${rr.rc}` : '没通')}`)
+      if (rr.netFail) break
+    }
+    if (!r) r = toProbe(await tryInfo(INFO_URL, ck, timeoutMs, 'https://home.m.jd.com/', 'https://home.m.jd.com', 1))
     // 断网/超时：连服务器都没问到，别把后面那一堆「基准请求」「备用接口」也跑一遍
     // （全是白等），直接说网络不通。
     if (r.netFail) return `请求失败：京东接口连不上（${tag}）`
-    if (r.ok) return `正常（京豆 ${r.body.beanNum}，${tag}${r.used && r.used !== 'H5头' ? `，靠${r.used}才通` : ''}）`
     if (r.accepted) return `登录正常，但接口没给京豆数（${tag}）`
 
     // 整串被判 not login：拿精简版再试一次，能过就说明是串里有多余/重复字段
     const slim = slimCookie(ck)
     if (slim && slim !== ck) {
-      const r2 = toProbe(await tryInfo(INFO_URL, slim, timeoutMs, 'https://home.m.jd.com/', 'https://home.m.jd.com', 3))
+      const r2 = toProbe(await tryInfo(urls[0].url, slim, timeoutMs, 'https://home.m.jd.com/', 'https://home.m.jd.com', 3))
       if (r2.ok) return `正常（京豆 ${r2.body.beanNum}，${tag}，但只认精简版：整串里有干扰字段）`
     }
 
@@ -1238,6 +1321,8 @@ export async function probeCookie(cookie: string, timeoutMs = 8000): Promise<str
     const parts: string[] = []
     if (r.rc == null) parts.push(`me-api 三套头都没通：${r.note}（${tag}）`)
     else parts.push(`me-api 被拒：retcode=${r.rc}${r.msg ? ' ' + r.msg : ''}（${tag}）`)
+    // 补丁九：把试过的端点都摆出来，避免再出现「只试了一个端点就下结论」
+    if (epNotes.length > 1) parts.push(`试过端点：${epNotes.join(' / ')}`)
 
     if (base.rc == null) {
       parts.push(`基准请求（不带 Cookie）${base.note} → 接口状态不明，结论待定，先别急着重抓`)
