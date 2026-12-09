@@ -27,6 +27,8 @@ import {
   getStoredCookie,
   getBoxJsCookie,
   cookieSig,
+  normalizeCookie,
+  cookieInfo,
   type DayBean,
 } from './utils'
 
@@ -144,7 +146,9 @@ function App() {
       const bean = r.bean
       const ck = r.cookie
       const cookieSource = r.refreshed ? '新抓的 Cookie' : '本地存的 Cookie'
-      if (ck && ck !== cookie) setCookie(ck)
+      // 用进去的那串是洗干净的（原样粘进来可能带换行/引号），
+      // 回填到输入框也回填干净的，免得用户看着 2881 字符以为是好的。
+      if (ck && ck !== cookie) setCookie(normalizeCookie(ck))
       let local = ''
       if (bean.avatarUrl) local = await downloadAvatar(bean.avatarUrl)
       if (!local && FileManager.existsSync(avatarPath)) local = avatarPath
@@ -173,7 +177,7 @@ function App() {
       if (!FileManager.existsSync(root)) FileManager.createDirectorySync(root, true)
       FileManager.writeAsStringSync(cachePath, JSON.stringify(data))
       Storage.set('jdbean_cache', data, { shared: true })
-      if (ck) Storage.set('jd_cookie', ck, { shared: true })
+      if (ck) Storage.set('jd_cookie', normalizeCookie(ck), { shared: true })
       // Cookie 过期检查：总数拉到了但明细报了非 0 的 code（如 code=3），
       // 发一次通知提醒重抓；没过期就把上次的通知标记清掉。
       if (isCookieExpired('', bean.detailError || '')) {
@@ -193,7 +197,12 @@ function App() {
       if (isCookieExpired(String(e), '')) {
         void notifyCookieExpired()
       }
-      setStatus('拉取失败：' + String(e) + '\n已自动检查三处 Cookie，结果见下面「Cookie 自检」。')
+      // String(err) 自带「Error: 」前缀，去掉再显示，别出现双层前缀
+      setStatus(
+        '拉取失败：' +
+          String(e).replace(/^Error:\s*/, '') +
+          '\n已自动检查三处 Cookie，结果见下面「Cookie 自检」。',
+      )
       // 失败就不用等用户再点按钮了，直接查一遍：
       // 输入框 / 共享域 / BoxJs 各是多少字符、能不能登录、小组件上次读到什么。
       void checkCookies()
@@ -201,7 +210,7 @@ function App() {
   }
 
   // 三处 Cookie 挨个自检：输入框 / 共享域 / BoxJs。
-  // 拉取失败时用来分清是「没存进去」「缺 pt_key」还是「真过期了」。
+  // 拉取失败时用来分清是「没存进去」「格式脏」「缺 pt_key」还是「真过期了」。
   async function checkCookies() {
     setDiag('检查中…')
     const rows: string[] = []
@@ -218,7 +227,9 @@ function App() {
         rows.push(`${s.name}：没有`)
         continue
       }
-      rows.push(`${s.name}：${await probeCookie(s.v)}`)
+      // 先报「这串长什么样」（多少字符、整理掉多少、有没有重复 pt_key），
+      // 再报「能不能登录」。分开看才知道是格式问题还是真过期。
+      rows.push(`${s.name}：${cookieInfo(s.v)}｜${await probeCookie(s.v)}`)
     }
     if (input && stored) {
       rows.push(`输入框和共享域：${cookieSig(input) === cookieSig(stored) ? '同一串' : '不是同一串'}`)
@@ -240,12 +251,22 @@ function App() {
   useEffect(() => {
     try {
       const v: any = Storage.get('jd_cookie', { shared: true })
-      if (typeof v === 'string' && v.trim()) setCookie(v.trim())
+      if (typeof v === 'string' && v.trim()) setCookie(normalizeCookie(v))
     } catch (e) {}
     if (FileManager.existsSync(prefPath)) {
       try {
         const pref = JSON.parse(FileManager.readAsStringSync(prefPath) || '{}')
-        if (pref.cookie) setCookie(pref.cookie)
+        if (pref.cookie) {
+          // 早先版本可能把带换行/引号的一整段原样存进来了（粘的时候带进来的），
+          // 打开 App 时顺手洗一遍，并告诉用户洗掉了什么——
+          // 不然他会以为自己填的是对的，一直找不到为什么「Cookie 更新了还是失败」。
+          const raw = String(pref.cookie)
+          const clean = normalizeCookie(raw)
+          if (clean !== raw.trim()) {
+            setDiag(`输入框里的 Cookie 已自动整理：${cookieInfo(raw)}\n点「保存并验证 Cookie」把整理后的存下来。`)
+          }
+          setCookie(clean)
+        }
         if (pref.slots) setSlotsText(String(pref.slots))
       } catch (e) {
         console.error('Failed to parse preference', e)
@@ -279,7 +300,7 @@ function App() {
   // 到更新点系统就不给唤醒了——小组件「到点不刷新」多半是这么来的。
   useEffect(() => {
     if (!loaded) return
-    const payload = JSON.stringify({ cookie, slots: slotsText })
+    const payload = JSON.stringify({ cookie: normalizeCookie(cookie), slots: slotsText })
     if (payload === lastSavedPref) return
     const timer = setTimeout(() => {
       lastSavedPref = payload
@@ -287,8 +308,10 @@ function App() {
         if (!FileManager.existsSync(root)) {
           FileManager.createDirectorySync(root, true)
         }
-        FileManager.writeAsStringSync(prefPath, payload)
-        if (cookie) Storage.set('jd_cookie', cookie, { shared: true })
+        // 写盘写整理后的：输入框里可能还带着换行/引号，原样落盘
+        // 会让小组件那边（另一个进程）也读到脏串。
+        FileManager.writeAsStringSync(prefPath, JSON.stringify({ cookie: normalizeCookie(cookie), slots: slotsText }))
+        if (cookie) Storage.set('jd_cookie', normalizeCookie(cookie), { shared: true })
         Storage.set('jd_refresh_slots', slotsText, { shared: true })
         Widget.reloadAll()
       } catch (e) {}
@@ -381,19 +404,23 @@ function App() {
             <SecureField title="粘贴京东 Cookie..." value={cookie} onChanged={setCookie} />
           </HStack>
           <Text foregroundStyle="secondaryLabel">
-            和京东价格那个小组件共用同一个 Cookie，填过一次就不用再填；也可以用 Loon 抓（Jd.lpx），Cookie 会自动写进 BoxJs。每次刷新优先用输入框里这串，再试 BoxJs 里 Loon 新抓的，最后用本地存的。Cookie 只存在手机本地，不会上传云端，也不要提交到 GitHub。
+            和京东价格那个小组件共用同一个 Cookie，填过一次就不用再填；也可以用 Loon 抓（Jd.lpx），Cookie 会自动写进 BoxJs。每次刷新优先用输入框里这串，再试 BoxJs 里 Loon 新抓的，最后用本地存的。粘进来的串会自动整理（去掉 Cookie: 前缀、换行、引号、重复的 pt_key），整理前后多少字符会写在下面。Cookie 只存在手机本地，不会上传云端，也不要提交到 GitHub。
           </Text>
           <Button
             title="保存并验证 Cookie"
             action={async () => {
-              const ck = String(cookie || '').trim()
-              if (!ck) {
+              const raw = String(cookie || '').trim()
+              if (!raw) {
                 setDiag('输入框是空的，先把 Cookie 粘进来')
                 return
               }
-              setDiag('验证中…')
-              const r = await probeCookie(ck)
-              setDiag(`验证：${r}`)
+              // 先把格式洗干净再验证：粘带换行的 2881 字符时，
+              // 直接拿原文去请求会被判 not login，洗一下往往就能用了。
+              const ck = normalizeCookie(raw)
+              const info = cookieInfo(raw)
+              setDiag(`验证中…（${info}）`)
+              const r = await probeCookie(raw)
+              setDiag(`${info}\n验证：${r}`)
               if (!/^正常/.test(r)) {
                 // 不把验证不过的 Cookie 写进去，免得把还能用的那串覆盖掉
                 return
@@ -405,6 +432,8 @@ function App() {
                 lastSavedPref = payload
                 Storage.set('jd_cookie', ck, { shared: true })
               } catch (e) {}
+              // 输入框也换成干净的那串，别让用户下次打开又看到 2881 字符
+              if (ck !== raw) setCookie(ck)
               // 立刻让小组件用新 Cookie 重跑一次，不用等下一个更新点
               Widget.reloadAll()
               refresh()
@@ -416,7 +445,8 @@ function App() {
           {diag ? <Text foregroundStyle="secondaryLabel">{diag}</Text> : null}
           <Text foregroundStyle="secondaryLabel">
             拉取失败时点一下：分别用「输入框 / 共享域 / BoxJs」里的 Cookie 各请求一次京豆总数，
-            直接看出是哪一串不行——缺 pt_key、被服务器拒（retcode），还是请求超时。
+            每行先报这串长什么样（多少字符、整理掉多少、有没有重复的 pt_key），
+            再报能不能登录——缺 pt_key、被服务器拒（retcode），还是请求超时。
           </Text>
         </Section>
         <Section header={<Text>刷新时间</Text>}>

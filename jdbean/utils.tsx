@@ -88,27 +88,153 @@ export function clearCookieExpiredFlag(): void {
 // 京东登录态的核心是 pt_key，换号 / 重新登录它一定变。
 // 拿不到 pt_key 时退回「长度 + 首尾片段」，也足够区分是不是同一串。
 export function cookieSig(cookie: string): string {
-  const s = String(cookie || '').trim()
+  const s = normalizeCookie(cookie)
   if (!s) return ''
   const m = s.match(/(?:^|;\s*)pt_key=([^;]+)/)
   const key = m ? m[1] : s
   return `${key.length}:${key.slice(0, 10)}:${key.slice(-6)}`
 }
 
+// ---- Cookie 整理 ----
+//
+// 2026-12-09 遇到的真实情况：用户粘进来的「Cookie」有 2881 字符，
+// 京东回 `retcode=1001 not login`。正常京东登录 Cookie 也就三四百字符，
+// 这么长基本是从别处整段复制带进来的：`Cookie:` 前缀、换行、首尾引号、
+// JSON 转义（\" \\n）、甚至同一段里两个 pt_key 拼在一起。
+// 这些杂质会让请求头变形，服务器解析不到有效的 pt_key，就当成没登录。
+//
+// 这里做的是「洗」而不是「猜」：只做格式上的归一，绝不改动 pt_key 的值。
+//   · 去掉 Cookie: 前缀、包裹的引号、反斜杠转义
+//   · 换行 / 制表符 → 分隔符（一整段多行文本本来就是这么断的）
+//   · 只有空格没有分号时（`a=1 b=2`），在 ` xxx=` 前面再断一刀
+//   · 等号两边空格去掉，空段丢掉
+//   · 同名 key 只留最后一个（浏览器/App 里重复的通常是新值在后面）
+//
+// 空值（`key=`）直接丢掉：京东的 Cookie 里 `key=` 这种空串是有的，
+// 留着不会更有用，反而让长度虚高。
+export function normalizeCookie(raw: string): string {
+  let s = String(raw || '').trim()
+  if (!s) return ''
+  s = s.replace(/^\s*cookie\s*:\s*/i, '')
+  s = s.replace(/^["'`]+|["'`]+$/g, '')
+  s = s.replace(/\\r|\\n|\\t/g, '; ')
+  s = s.replace(/[\r\n\t]+/g, '; ')
+  s = s.replace(/\\"/g, '"').replace(/\\\\/g, '\\')
+  const map = new Map<string, string>()
+  const take = (part: string) => {
+    // 一段里可能挤着好几个 key（粘贴时把 ";" 弄丢了，只剩空格）
+    for (const piece of part.split(/\s+(?=[A-Za-z_$][\w.$\-]*\s*=)/)) {
+      const p = piece.trim()
+      if (!p) continue
+      const i = p.indexOf('=')
+      if (i <= 0) continue
+      const k = p.slice(0, i).trim()
+      const v = p.slice(i + 1).trim()
+      if (!k || !v) continue
+      // 只在 key 不像 cookie 名（含空格/引号）时放弃，别把 pt_key 洗坏
+      if (/[\s;"]/.test(k)) continue
+      map.set(k, v)
+    }
+  }
+  for (const part of s.split(';')) take(part)
+  return Array.from(map.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ')
+}
+
+// 精简版：只留京豆接口真正认的字段。
+//
+// 为什么需要：京东全量 Cookie（带 __jda、shshshfpb、__jdv…）两三千字符是正常的，
+// 但一旦里面混了两个不同的 pt_key（旧的和新的一起复制进来），服务器取哪个不好说，
+// 取到旧的就回 retcode=1001 not login——看起来完全像「Cookie 过期了」。
+// 归一的时候已经按 key 去重（留最后一个），这里再退一步：只发 pt_key / pt_pin，
+// 让服务器没有第二个 pt_key 可选。只有在整串被拒之后才试，正常情况不多花一次请求。
+export function slimCookie(raw: string): string {
+  const c = normalizeCookie(raw)
+  if (!c) return ''
+  const pick = (k: string) => {
+    const m = c.match(new RegExp('(?:^|; )' + k + '=([^;]*)'))
+    return m ? m[1] : ''
+  }
+  const key = pick('pt_key')
+  const pin = pick('pt_pin')
+  if (!key || !pin) return ''
+  const wskey = pick('wskey')
+  return `pt_key=${key}; pt_pin=${pin}` + (wskey ? `; wskey=${wskey}` : '')
+}
+
+// 一眼看清这串 Cookie 到底是什么：整理前后多长、有没有 pt_key/pt_pin、
+// 有几个重复字段、重复的是同值还是不同值。App 的自检和 probeCookie 都用它输出。
+//
+// 「两个不同的 pt_key」很关键：这说明粘进来的其实是两串 Cookie 拼在一起
+// （常见于「旧的 + 新的」一起复制），洗的时候只能留一个，留错了就还是没登录。
+function countKey(raw: string, key: string): { n: number; distinct: number } {
+  const needle = key + '='
+  const vals = new Set<string>()
+  let n = 0
+  let i = raw.indexOf(needle)
+  while (i !== -1) {
+    const prev = i > 0 ? raw[i - 1] : ''
+    // 前面不能还是字段名字符，否则匹配到的是 xxxpt_key=
+    if (!prev || !/[A-Za-z0-9_.\-]/.test(prev)) {
+      n++
+      let v = ''
+      let j = i + needle.length
+      while (j < raw.length && !/[;\s"&]/.test(raw[j])) {
+        v += raw[j]
+        j++
+      }
+      vals.add(v)
+    }
+    i = raw.indexOf(needle, i + needle.length)
+  }
+  return { n, distinct: vals.size }
+}
+
+export function cookieInfo(raw: string): string {
+  const before = String(raw || '').trim()
+  const after = normalizeCookie(before)
+  if (!before) return '没有'
+  const k = countKey(before, 'pt_key')
+  const p = countKey(before, 'pt_pin')
+  const flags: string[] = []
+  if (!/pt_key=/.test(after)) flags.push('缺 pt_key')
+  if (!/pt_pin=/.test(after)) flags.push('缺 pt_pin')
+  if (k.n > 1) flags.push(`pt_key 有 ${k.n} 个${k.distinct > 1 ? '不同值（只能用最后一个）' : ''}`)
+  if (p.n > 1) flags.push(`pt_pin 有 ${p.n} 个${p.distinct > 1 ? '不同值' : ''}`)
+  if (/[\r\n]/.test(before)) flags.push('含换行')
+  if (/^\s*cookie\s*:/i.test(before)) flags.push('含 Cookie: 前缀')
+  if (/\\["nr]/.test(before)) flags.push('含转义字符')
+  const size = before.length === after.length ? `${after.length} 字符` : `${before.length}→${after.length} 字符（已整理）`
+  return size + (flags.length ? '，' + flags.join('、') : '')
+}
+
 // 本地能拿到的 Cookie（都不走网络，小组件里最快）：
 // 1) Storage 共享域（价格 App / 本 App 写进去的）
 // 2) 本项目的 preference.json
+//
+// 共享域里那串顺手做一次「自愈」：早先版本是原样落盘的，可能带着换行/引号/
+// 两个 pt_key。读的时候洗一遍就已经能用了，但把洗干净的写回去更好——
+// 不然 App 的自检、小组件的诊断里永远显示 2881 字符，看着还是像没修好。
 export function getStoredCookie(): string {
   try {
     const v: any = Storage.get('jd_cookie', { shared: true })
-    if (typeof v === 'string' && v.trim()) return v.trim()
+    if (typeof v === 'string' && v.trim()) {
+      const clean = normalizeCookie(v)
+      if (clean && clean !== v.trim()) {
+        try {
+          Storage.set('jd_cookie', clean, { shared: true })
+        } catch (e) {}
+      }
+      return clean
+    }
   } catch (e) {}
   try {
     const root = Path.join(FileManager.appGroupDocumentsDirectory, Script.name)
     const prefPath = Path.join(root, 'preference.json')
     if (FileManager.existsSync(prefPath)) {
       const pref = JSON.parse(FileManager.readAsStringSync(prefPath) || '{}')
-      if (pref.cookie) return String(pref.cookie).trim()
+      if (pref.cookie) return normalizeCookie(String(pref.cookie))
     }
   } catch (e) {}
   return ''
@@ -116,7 +242,7 @@ export function getStoredCookie(): string {
 
 // 抓到新的就写回共享域，价格那个小组件/App 也跟着用新的。
 export function saveSharedCookie(cookie: string): void {
-  const s = String(cookie || '').trim()
+  const s = normalizeCookie(cookie)
   if (!s) return
   try {
     Storage.set('jd_cookie', s, { shared: true })
@@ -314,6 +440,13 @@ export async function fetchBean(
   const pageTimeoutMs = (opts && opts.pageTimeoutMs) || 5000
   const maxPages = (opts && opts.maxPages) || 8
 
+  // 所有请求都从这里过，所以在这里统一洗一次：用户在 App 输入框里粘的、
+  // 共享域里早先存下的、BoxJs 里 Loon 抓的，都可能带换行/引号/Cookie: 前缀。
+  // 带换行的 Cookie 塞进请求头会变形，服务器解析不到 pt_key，就回
+  // `retcode=1001 not login`——看起来像「Cookie 过期」，其实是格式脏了。
+  cookie = normalizeCookie(cookie)
+  if (!cookie) throw new Error('还没拿到 Cookie：打开 App 填一次，或者用 Loon 抓一次。')
+
   // 只带 UA + Cookie 时，京东偶尔会回 retcode=0 但 data 里没有 assetInfo
   // （看起来像「Cookie 没更新成功」，其实是请求头不像 App/网页端）。
   // 把 App/H5 都会带的几个头补齐，成本为零。
@@ -448,10 +581,9 @@ export async function fetchBeanAuto(opts?: {
   const boxjsMs = (opts && opts.boxjsMs) || 2000
   const pageTimeoutMs = (opts && opts.pageTimeoutMs) || 5000
   const preferBoxJs = !!(opts && opts.preferBoxJs)
-  const extra = String((opts && opts.extraCookie) || '').trim()
+  const extra = normalizeCookie(String((opts && opts.extraCookie) || ''))
 
   const local = getStoredCookie()
-  const localSig = cookieSig(local)
   let boxjsCookie = ''
   let boxjsAsked = false
   let partial: BeanAutoResult | null = null
@@ -459,17 +591,17 @@ export async function fetchBeanAuto(opts?: {
   // 试过哪几串、各自为什么不行：失败时拼到错误信息里，
   // 小组件/App 都能看到「到底是哪一串、多少字符、被拒还是超时」。
   const triedLog: string[] = []
-  const labelOf = (c: string) =>
-    extra && cookieSig(c) === cookieSig(extra)
-      ? '输入框'
-      : localSig && cookieSig(c) === localSig
-        ? '共享域'
-        : 'BoxJs'
+  // 每串候选都带一个来源标签：输入框 / 共享域 / BoxJs，
+  // 精简重试再加「(精简)」。
+  // 注意这里按「整串」而不是按指纹记：精简版和整串是同一个 pt_key，
+  // 指纹一样，按指纹记会把精简版标成整串，也会把精简版当成重复项丢掉。
+  const labelByCookie = new Map<string, string>()
+  const labelOf = (c: string) => labelByCookie.get(c) || '其他'
 
   const askBoxJs = async (ms: number): Promise<string> => {
     if (boxjsAsked) return boxjsCookie
     boxjsAsked = true
-    boxjsCookie = await getBoxJsCookie(ms)
+    boxjsCookie = normalizeCookie(await getBoxJsCookie(ms))
     return boxjsCookie
   }
 
@@ -477,13 +609,15 @@ export async function fetchBeanAuto(opts?: {
   // 并留下 partial；网络错误（超时/断网）直接抛，不要误判成 Cookie 问题。
   const tryCookie = async (cookie: string): Promise<BeanAutoResult | null> => {
     if (!cookie) return null
-    const sig = cookieSig(cookie)
     const tag = `${labelOf(cookie)} ${cookie.length}字符`
+    // 和「本地存的那串」按整串比，不按指纹：精简版和整串指纹相同，
+    // 按指纹比会认为「没换」，成功之后就不写回共享域，下次又得重试两枪。
+    const isLocal = cookie === local
     try {
       const bean = await fetchBean(cookie, { pageTimeoutMs })
-      const out: BeanAutoResult = { bean, cookie, refreshed: !!localSig && sig !== localSig }
+      const out: BeanAutoResult = { bean, cookie, refreshed: !isLocal }
       if (!bean.detailError) {
-        if (sig !== localSig) saveSharedCookie(cookie)
+        if (!isLocal) saveSharedCookie(cookie)
         return out
       }
       // 总数拿到了、明细被拒：留作后备，继续试下一串
@@ -502,23 +636,33 @@ export async function fetchBeanAuto(opts?: {
   //   输入框（用户刚粘的，最可信）→ BoxJs（Loon 刚抓的）/ 本地共享域 → 另一串
   // 小组件没有输入框，就是「本地先试，失败再问 BoxJs」，不多花预算。
   const queue: string[] = []
-  const push = (c: string) => {
-    const s = String(c || '').trim()
+  const push = (c: string, label: string) => {
+    const s = normalizeCookie(String(c || ''))
     if (!s) return
-    const sig = cookieSig(s)
-    if (queue.some((x) => cookieSig(x) === sig)) return
+    // 按整串去重：同一个字符串才叫重复，指纹相同但内容不同（精简版）要试
+    if (queue.indexOf(s) !== -1) return
+    if (!labelByCookie.has(s)) labelByCookie.set(s, label)
     queue.push(s)
+  }
+  // 一串候选后面跟着它的精简版：整串被拒时，用「只留 pt_key/pt_pin」再试一次。
+  // 脏串里两个不同 pt_key 的情况，这一步能救回来；正常串根本走不到。
+  const pushPair = (c: string, label: string) => {
+    const s = normalizeCookie(String(c || ''))
+    if (!s) return
+    push(s, label)
+    const slim = slimCookie(s)
+    if (slim && slim !== s) push(slim, label + '(精简)')
   }
 
   // 第一批：优先的那串（有输入框就用输入框，不去先等 BoxJs 那 1.5 秒）
-  if (extra) push(extra)
+  if (extra) pushPair(extra, '输入框')
   if (preferBoxJs && !extra) {
-    push(await askBoxJs(boxjsMs))
-    push(local)
+    pushPair(await askBoxJs(boxjsMs), 'BoxJs')
+    pushPair(local, '共享域')
   }
   if (!preferBoxJs) {
-    push(local)
-    if (!queue.length) push(await askBoxJs(boxjsMs + 500))
+    pushPair(local, '共享域')
+    if (!queue.length) pushPair(await askBoxJs(boxjsMs + 500), 'BoxJs')
   }
 
   let i = 0
@@ -528,8 +672,8 @@ export async function fetchBeanAuto(opts?: {
       // 第一批都不行，才补第二批（BoxJs + 本地），指纹重复的不会重复进队
       if (refilled) break
       refilled = true
-      if (!boxjsAsked) push(await askBoxJs(boxjsMs))
-      push(local)
+      if (!boxjsAsked) pushPair(await askBoxJs(boxjsMs), 'BoxJs')
+      pushPair(local, '共享域')
       if (i >= queue.length) break
     }
     const r = await tryCookie(queue[i])
@@ -539,7 +683,9 @@ export async function fetchBeanAuto(opts?: {
 
   // 都不完整：有总数就先显示总数（明细下次再说）
   if (partial) return partial
-  const why = lastErr ? String(lastErr) : 'Cookie 可能过期了'
+  // String(err) 自带一个 "Error: " 前缀，外面还会再拼一次「拉取失败：」，
+  // 不去掉就会出现「拉取失败：Error: Error: 京豆总数…」这种双层前缀。
+  const why = lastErr ? String(lastErr).replace(/^Error:\s*/, '') : 'Cookie 可能过期了'
   const tried = triedLog.length ? `｜试过：${triedLog.join('；')}` : '｜试过：没有可用的 Cookie'
   throw new Error(why + tried)
 }
@@ -550,35 +696,62 @@ export async function fetchBeanAuto(opts?: {
 // 为什么需要它：拉取失败时，App 以前只显示一句「拉取失败：京豆总数拉取失败：…」，
 // 分不清是「Cookie 没存进去」「Cookie 缺 pt_key」还是「Cookie 真过期了」，
 // 只能靠猜。这里把三处来源挨个试一遍，把 retcode / 长度 / 有没有 pt_key 都摆出来。
-export async function probeCookie(cookie: string, timeoutMs = 8000): Promise<string> {
-  const ck = String(cookie || '').trim()
-  if (!ck) return '没有这串'
-  if (!/(?:^|;\s*)pt_key=/.test(ck)) return `缺 pt_key（${ck.length} 字符，可能没复制全）`
-  try {
-    const res = await fetchWithTimeout(
-      INFO_URL,
-      {
-        method: 'GET',
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
-          Cookie: ck,
-        },
+//
+// 先洗再试：以前是拿用户粘进来的原文直接请求，带着换行的那串进请求头会变形，
+// 服务器回 retcode=1001，看起来像「Cookie 过期」，其实洗一下就好。
+// 洗完还是 1001，就再拿精简版（只留 pt_key/pt_pin）试一次——
+// 那是「一串里两个不同 pt_key」的典型症状。
+function probeOnce(ck: string, timeoutMs: number): Promise<{ ok: boolean; rc?: any; msg?: string; body?: any; note?: string }> {
+  return fetchWithTimeout(
+    INFO_URL,
+    {
+      method: 'GET',
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
+        Cookie: ck,
       },
-      timeoutMs,
-    )
+    },
+    timeoutMs,
+  ).then(async (res: any) => {
     const text = await res.text()
     let j: any = null
     try {
       j = text && text.trim() ? JSON.parse(text) : null
     } catch (e) {
-      return `返回的不是 JSON（HTTP${res.status}）`
+      return { ok: false, note: `返回的不是 JSON（HTTP${res.status}）` }
     }
     if (j && j.retcode === '0' && j.data && j.data.assetInfo) {
-      return `正常（京豆 ${j.data.assetInfo.beanNum}，${ck.length} 字符）`
+      return { ok: true, body: j.data.assetInfo }
     }
-    return `被拒：retcode=${j && j.retcode}${j && j.msg ? ' ' + j.msg : ''}（${ck.length} 字符）`
+    return { ok: false, rc: j && j.retcode, msg: j && j.msg }
+  })
+}
+
+export async function probeCookie(cookie: string, timeoutMs = 8000): Promise<string> {
+  const raw = String(cookie || '').trim()
+  if (!raw) return '没有这串'
+  const info = cookieInfo(raw)
+  const ck = normalizeCookie(raw)
+  if (!/(?:^|;\s*)pt_key=/.test(ck)) {
+    // 缺 pt_key 就别浪费一次网络请求，直接把问题说出来
+    return `缺 pt_key（${info}，可能没复制全）`
+  }
+  const tag = raw.length === ck.length ? `${ck.length} 字符` : info
+  try {
+    let r = await probeOnce(ck, timeoutMs)
+    if (r.note) return `${r.note}（${tag}）`
+    if (r.ok) return `正常（京豆 ${r.body.beanNum}，${tag}）`
+
+    // 整串被判 not login：拿精简版再试一次，能过就说明是串里有多余/重复字段
+    const slim = slimCookie(ck)
+    if (slim && slim !== ck) {
+      const r2 = await probeOnce(slim, timeoutMs)
+      if (r2.ok) return `正常（京豆 ${r2.body.beanNum}，${tag}，但只认精简版：整串里有干扰字段）`
+    }
+    const hint = String(r.rc) === '1001' ? '，需要重新抓' : ''
+    return `被拒：retcode=${r.rc == null ? '无' : r.rc}${r.msg ? ' ' + r.msg : ''}（${tag}）${hint}`
   } catch (e) {
-    return '请求失败：' + String(e).slice(0, 50)
+    return '请求失败：' + String(e).slice(0, 50) + `（${tag}）`
   }
 }

@@ -577,7 +577,7 @@ function shouldFetch(
       // 拉失败：不转圈、不报错页，显示旧数据，但记下「这次试过了」，
       // 10 分钟后再试，不用像以前那样白等 6 小时。
       retry = true
-      const msg = String(e)
+      const msg = String(e).replace(/^Error:\s*/, '')
       failMsg = msg
       failError = /超时|timeout|timed out/.test(msg.toLowerCase())
         ? '请求超时'
