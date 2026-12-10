@@ -282,7 +282,7 @@ export function cookieInfo(raw: string): string {
   if (fl.kind === 'app') parts.push('APP态 Cookie（先试 APP 场景接口）')
   else if (fl.kind === 'web') parts.push('网页态 Cookie')
   else if (fl.why) parts.push(fl.why)
-  // 补丁十：登录态完整度 —— 缺 thor/wskey 才是「1001 not login」的真凶
+  // 登录票诊断：看 pt_key 前缀判断是不是有效票（见函数注释，2026-12-10 纠正）
   parts.push(cookieCompletenessNote(before))
   if (flags.length) parts.push(flags.join('、'))
   return parts.join('，')
@@ -388,14 +388,18 @@ export function cookieCompleteness(raw: string): { score: number; missing: strin
   return { score, missing, has }
 }
 
-// 一句话说明这串 Cookie 缺什么，给自检和报错用。
+// 一句话说明这串 Cookie 到底是什么票，给自检和报错用。
+// 2026-12-10 纠正：不再说「缺 thor/wskey 才是 1001 真因」——
+// 青龙只用 pt_key=app_open…; pt_pin=…（无 thor/wskey）就能让 me-api 返回 0。
+// 关键是看 pt_key 前缀：app_open=App登录票、AAJ=网页登录票、其他=多半是 p.3.cn 游客废票。
 export function cookieCompletenessNote(raw: string): string {
-  const { score, missing, has } = cookieCompleteness(raw)
+  const { has } = cookieCompleteness(raw)
   if (!has.includes('pt_key')) return '缺 pt_key'
-  if (score >= 8) return `登录态完整（${has.join('/')}）`
-  const lack = missing.filter((f) => f === 'thor' || f === 'wskey')
-  if (!lack.length) return `登录态基本完整（${has.join('/')}）`
-  return `⚠️ 登录态字段不全：缺 ${lack.join('、')}（有 ${has.join('/')}）`
+  const pk = (String(raw || '').match(/(?:^|;\s*)pt_key=([^;]+)/) || [])[1] || ''
+  const kind = /^app_open/.test(pk) ? 'app_open（App登录票）'
+    : /^AAJ/.test(pk) ? 'AAJ（网页登录票）'
+      : '⚠️ 前缀异常(' + pk.slice(0, 6) + ')，可能是 p.3.cn 游客废票'
+  return `pt_key=${kind}，${pk.length}字符；字段有 ${has.join('/')}`
 }
 
 // 抓到新的就写回共享域，价格那个小组件/App 也跟着用新的。
