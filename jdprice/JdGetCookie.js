@@ -180,7 +180,13 @@ if (typeof $request !== 'undefined' && $request.headers) {
         'pt_key：' + ptKeyKind(cookie) + '，' + (newPk ? newPk.length : 0) + ' 字符\n' +
         '字段：' + fields + '\n' +
         '长度：本次 ' + cookie.length + ' / 已存 ' + (old ? old.length : 0) + ' 字符\n' +
-        '设备字段：' + (dev.length ? dev.join(', ') : '没有（⚠️ 缺 __jda 这类，服务器可能不认）') + '\n' +
+        '设备字段：' + (dev.length
+          ? dev.join(', ')
+          : newRank === 3
+            ? '无（正常：App 调 me-api 只带 pt_key/pt_pin）'
+            : '没有（⚠️ 缺 __jda 这类，可能不认）') + '\n' +
+        'pt_key 指纹：' + (newPk ? newPk.slice(0, 10) + '…' + newPk.slice(-4) : '无') +
+        '｜已存 ' + (oldPk ? oldPk.slice(0, 10) + '…' + oldPk.slice(-4) : '无') + '\n' +
         'App 特征：UA=' + (appUa ? appUa.split(';').slice(0, 3).join(';') : '无') +
         '｜eid=' + (eid ? '有' : '无') +
         '｜h5st=' + (hasH5st ? '有' : '无') + '\n' +
