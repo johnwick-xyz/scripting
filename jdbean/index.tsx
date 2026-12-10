@@ -31,6 +31,7 @@ import {
   loadAppProfile,
   appProfileLabel,
   probeIsLogin,
+  getBoxJsBeanTotal,
   normalizeCookie,
   cookieInfo,
   cookieFlavor,
@@ -437,6 +438,19 @@ function App() {
         rows.push('上次成功：没有记录（这串 Cookie 从来没成功拉到过）')
       }
     } catch (e) {}
+    // Loon 截到的京豆数（jdprice/JdCaptureBean.js）。
+    // 直连 me-api 这条路已经被证实走不通（退出重登仍 1001），所以这个数才是主力。
+    try {
+      const cap = await getBoxJsBeanTotal(1500)
+      rows.push(
+        cap
+          ? `Loon 截到的京豆数：${cap.total}${cap.nick ? '（' + cap.nick + '）' : ''}，更新于 ${
+              cap.at ? cap.at.slice(0, 16).replace('T', ' ') : '未知'
+            }`
+          : 'Loon 截到的京豆数：还没有（打开京东 App 进「我的」，让它请求一次就会记下来）',
+      )
+    } catch (e) {}
+
     // 小组件是另一个进程，App 里检查通过不代表它也能读到——
     // 这里把小组件上一次运行时自己记的「读到多少字符」摆出来对照。
     try {

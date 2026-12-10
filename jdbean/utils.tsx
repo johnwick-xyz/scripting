@@ -544,6 +544,36 @@ export function getBoxJsCookie(ms = 1500): Promise<string> {
   })
 }
 
+// Loon 拦下来的京豆总数（见 jdprice/JdCaptureBean.js）。
+//
+// 2026-12-10：me-api 直连已经被证实走不通——Cookie 正常、请求头送达、三种端点全 1001、
+// 精简版也拒、连跟 me-api 无关的 plogin islogin 都回 0，而且**退出重登之后仍然 1001**。
+// 也就是说对方不接受「我们这个客户端」，不是票的问题，再怎么改代码都换不来一个 200。
+//
+// 但京东 App 自己调这个接口是好的（Loon 通知里「来源：me-api.jd.com」就是它发的），
+// 响应里就有真实的 beanNum。所以让 Loon 把那一下截下来写进 BoxJs，这里读出来用。
+// 代价：只有打开京东 App 时才更新——京豆本来也不会自己在半夜变，对小组件够用。
+export interface CapturedBean {
+  total: number
+  nick: string
+  at: string
+}
+
+export async function getBoxJsBeanTotal(ms = 1500): Promise<CapturedBean | null> {
+  try {
+    const [t, n, a] = await Promise.all([
+      readBoxJs('http://boxjs.com/query/data/jdbean_total', ms),
+      readBoxJs('http://boxjs.com/query/data/jdbean_nick', ms),
+      readBoxJs('http://boxjs.com/query/data/jdbean_total_at', ms),
+    ])
+    const total = parseInt(String(t || '').trim(), 10)
+    if (!isFinite(total) || total < 0) return null
+    return { total, nick: String(n || '').trim(), at: String(a || '').trim() }
+  } catch (e) {
+    return null
+  }
+}
+
 // 一个跟 me-api 无关的登录态判据。
 //
 // 为什么需要：me-api 回 1001 有两种可能——票真死了，或者京东对这个接口加了风控/签名。
@@ -552,6 +582,7 @@ export function getBoxJsCookie(ms = 1500): Promise<string> {
 // 不校验 UA 和 Referer，是最便宜的一次判别：
 //   islogin=1 → 票是活的 → 问题在 me-api 这个接口，该换接口而不是重登
 //   islogin=0 → 服务器不认这票 → 直接去京东 App 退出重登，别再改代码
+// 注意：这个接口本来是给网页票（AAJ 开头）用的，App 票（app_open）回 0 有可能是误报。
 export async function probeIsLogin(cookie: string, ms = 5000): Promise<string> {
   const ck = normalizeCookie(cookie)
   if (!ck) return '没有 Cookie，跳过'
@@ -1433,6 +1464,26 @@ export async function fetchBeanAuto(opts?: {
 
   // 都不完整：有总数就先显示总数（明细下次再说）
   if (partial) return partial
+  // 最后一条路：Loon 截下来的京豆数（见 jdprice/JdCaptureBean.js）。
+  // 直连已经被证实走不通了（Cookie 正常、头送达、三种端点 1001、退出重登仍 1001），
+  // 但这个数是京东 App 自己从服务器拿到的真实值，比显示「拉取失败」有用得多。
+  const cap = await getBoxJsBeanTotal(boxjsMs)
+  if (cap) {
+    const at = cap.at ? cap.at.slice(5, 16).replace('T', ' ') : ''
+    return {
+      bean: {
+        total: cap.total,
+        nickname: cap.nick || '',
+        avatarUrl: '',
+        days: [],
+        detailError: '来自 Loon 拦截（打开京东 App 时更新' + (at ? '，' + at : '') + '）',
+        detailDebug: '',
+      },
+      cookie: '',
+      refreshed: false,
+    }
+  }
+
   // String(err) 自带一个 "Error: " 前缀，外面还会再拼一次「拉取失败：」，
   // 不去掉就会出现「拉取失败：Error: Error: 京豆总数…」这种双层前缀。
   const why = lastErr ? String(lastErr).replace(/^Error:\s*/, '') : 'Cookie 可能过期了'
