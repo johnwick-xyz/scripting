@@ -494,20 +494,28 @@ function planNextReload(now: Date, slots: number[], retry: boolean): Date {
 // cookieChanged：用户重新抓了 Cookie（指纹变了）。这种情况下上次的失败是
 // 旧 Cookie 造成的，跟「刚试过」「试满 3 次」都没关系，直接放行——
 // 不然重新抓到 Cookie 后还得傻等到下一个更新点。
+//
+// deadThisSlot：京东在这个更新点明确注销了 pt_key。只在这个更新点内别再重试
+// （反复打同一串死 Cookie 有风控），**不能**跨更新点一直拦——
+// 之前就是这么写的（cached.cookieDead 一真就永远 return false），结果：
+// 用户在 Loon 里重新抓了新 Cookie（只进了 BoxJs，共享域还是旧的），
+// cookieChanged 判不出来（只比共享域），cookieDead 又一直拦着，
+// fetchBeanAuto 根本没机会去问 BoxJs，小组件从此再也不更新，只能打开 App 才救得回来。
+// 改成只拦当前这个更新点：下一个更新点照常拉一次，fetchBeanAuto 会去 BoxJs
+// 拿新抓的那串，成功就写回共享域，自己就恢复了。
 function shouldFetch(
   cached: BeanData | null,
   slotTs: number,
   sinceTry: number,
   failInSlot: number,
   cookieChanged: boolean,
+  deadThisSlot: boolean,
 ): boolean {
   if (!cached || cached.total == null) return true
   const updatedTs = cached.updatedTs || 0
   if (updatedTs >= slotTs) return false
   if (cookieChanged) return true
-  // 京东已经明确注销了这串 pt_key：重试只会反复打同一串死 Cookie，
-  // 而高频请求本身有风控，可能连带影响用户下次新抓的那串。等换了 Cookie 再来。
-  if (cached.cookieDead) return false
+  if (deadThisSlot) return false
   return sinceTry > MIN_RETRY_GAP_MS && failInSlot < FAIL_MAX_PER_SLOT
 }
 
@@ -530,13 +538,17 @@ function shouldFetch(
   const slotTs = currentSlot(now, slots).getTime()
   const slotKey = String(slotTs)
   const failInSlot = cached && cached.failSlotTs === slotKey ? cached.failCount || 0 : 0
+  // cookieDead 只认「这个更新点里被注销的」：failSlotTs 是失败时记的更新点，
+  // 和当前更新点对得上才算本档已死；对不上说明是上一个更新点的事，
+  // 这一档照常拉（用户可能已经重抓了，fetchBeanAuto 会去 BoxJs 拿新的）。
+  const deadThisSlot = !!(cached && cached.cookieDead && cached.failSlotTs === slotKey)
 
   // 现在手里的 Cookie 和「上次失败时用的那串」是不是同一串。
   // 只读共享域/preference，本地操作，不花小组件预算。
   const nowSig = cookieSig(getStoredCookie())
   const cookieChanged = !!(nowSig && cached && cached.cookieSig && nowSig !== cached.cookieSig)
 
-  const needFetch = shouldFetch(cached, slotTs, sinceTry, failInSlot, cookieChanged)
+  const needFetch = shouldFetch(cached, slotTs, sinceTry, failInSlot, cookieChanged, deadThisSlot)
 
   let shown: BeanData | null = hasData ? cached : null
   let retry = false
