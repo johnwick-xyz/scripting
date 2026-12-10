@@ -544,6 +544,45 @@ export function getBoxJsCookie(ms = 1500): Promise<string> {
   })
 }
 
+// 一个跟 me-api 无关的登录态判据。
+//
+// 为什么需要：me-api 回 1001 有两种可能——票真死了，或者京东对这个接口加了风控/签名。
+// 两者在 App 里长得一模一样，光看 me-api 永远分不开（我们已经在这上面绕了好几轮）。
+// plogin 的 islogin 只回答一个问题：这串 pt_key 还认不认。它不需要签名、
+// 不校验 UA 和 Referer，是最便宜的一次判别：
+//   islogin=1 → 票是活的 → 问题在 me-api 这个接口，该换接口而不是重登
+//   islogin=0 → 服务器不认这票 → 直接去京东 App 退出重登，别再改代码
+export async function probeIsLogin(cookie: string, ms = 5000): Promise<string> {
+  const ck = normalizeCookie(cookie)
+  if (!ck) return '没有 Cookie，跳过'
+  try {
+    const res = await fetchWithTimeout(
+      'https://plogin.m.jd.com/cgi-bin/ml/islogin',
+      {
+        method: 'GET',
+        headers: {
+          Cookie: ck,
+          Accept: '*/*',
+          'User-Agent': UA_H5,
+          Referer: 'https://home.m.jd.com/',
+        },
+      },
+      ms,
+    )
+    const text = await res.text()
+    const m = text.match(/"islogin"\s*:\s*"?(\d)"?/)
+    if (!m) {
+      const head = text.slice(0, 40).replace(/\s+/g, ' ')
+      return `测不了（HTTP${res.status}${head ? '，返回 ' + head : ''}）`
+    }
+    return m[1] === '1'
+      ? '1（票是活的 → 问题在 me-api 接口，不在票）'
+      : '0（服务器不认这票 → 需要重新登录）'
+  } catch (e) {
+    return '测不了（请求没发出去）'
+  }
+}
+
 // ---- App 真实请求特征（UA / x-api-eid-token） ----
 //
 // 2026-12-10，拿到关键对照之后加的。

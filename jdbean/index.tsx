@@ -30,6 +30,7 @@ import {
   cookieCompleteness,
   loadAppProfile,
   appProfileLabel,
+  probeIsLogin,
   normalizeCookie,
   cookieInfo,
   cookieFlavor,
@@ -402,6 +403,9 @@ function App() {
     const probeCk = normalizeCookie(input || stored || fromBoxJs)
     if (probeCk) {
       rows.push('请求头自检：' + (await echoHeader(probeCk)))
+      // 跟 me-api 无关的登录态判据：票到底是活的还是死的。
+      // 这行是「该换接口」和「该重新登录」的分水岭，比在 me-api 上反复换头有用得多。
+      rows.push('登录态鉴别：' + (await probeIsLogin(probeCk)))
     }
 
     // 截图 4 里最关键的一条线索：App 顶部还显示着「你就是韭菜吖 6609 京豆」，
