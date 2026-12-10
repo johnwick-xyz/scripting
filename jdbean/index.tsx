@@ -27,6 +27,7 @@ import {
   getStoredCookie,
   getBoxJsCookie,
   cookieSig,
+  cookieCompleteness,
   normalizeCookie,
   cookieInfo,
   cookieFlavor,
@@ -305,14 +306,40 @@ function App() {
   async function checkCookies() {
     setDiag('检查中…')
     const rows: string[] = []
-    const input = String(cookie || '').trim()
+    let input = String(cookie || '').trim()
     const stored = getStoredCookie()
     const fromBoxJs = await getBoxJsCookie(2000)
+
+    // 2026-12-10：这里有个能把人绕死的陷阱。
+    // Loon 已经把新抓的、更完整的串写进 BoxJs 了，但输入框 / preference.json 里
+    // 还留着上次手动粘贴的旧串。自检如果一直拿旧串去问，就永远 retcode=1001，
+    // 看起来像「改了代码也没用」——其实新票压根没被测到。
+    // 所以：BoxJs 那串更完整（登录字段更多，或字段一样但明显更长）就自动换上并落盘。
+    let adopted = ''
+    try {
+      const cand = normalizeCookie(fromBoxJs)
+      const cur = normalizeCookie(input || stored)
+      if (cand && cand !== cur) {
+        const a = cookieCompleteness(cur)
+        const b = cookieCompleteness(cand)
+        if (b.score > a.score || (b.score === a.score && cand.length > cur.length + 20)) {
+          setCookie(cand)
+          lastWriteError = saveCookieLocal(cand, slotsText) || lastWriteError
+          cookieOrigin = 'BoxJs（Loon 抓的，已自动采用）'
+          input = cand
+          adopted = cand
+        }
+      }
+    } catch (e) {}
+
     const sources = [
       { name: '输入框', v: input },
       { name: '共享域', v: stored },
-      { name: 'BoxJs', v: fromBoxJs },
+      { name: 'BoxJs', v: adopted || fromBoxJs },
     ]
+    if (adopted) {
+      rows.push('⚠️ 输入框里原来是旧的，已自动换成 BoxJs 里 Loon 抓的那串（更完整）')
+    }
     // 三处经常是**同一串**（用户截图里输入框和 BoxJs 都是 2875 字符）。
     // 同一串只探一次：京东对同一 pt_key 的高频请求有风控，
     // 「并发请求过高会被当成单设备多线程模拟机器人，直接封禁」——
