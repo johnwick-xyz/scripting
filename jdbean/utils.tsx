@@ -1428,19 +1428,36 @@ export async function probeCookie(cookie: string, timeoutMs = 8000): Promise<str
     // 补丁九：把试过的端点都摆出来，避免再出现「只试了一个端点就下结论」
     if (epNotes.length > 1) parts.push(`试过端点：${epNotes.join(' / ')}`)
 
-    // **补丁十：缺登录态字段是 1001 的头号真凶，优先级高于下面所有推理。**
-    // Loon 抓到 p.3.cn（查价接口）的 Cookie 时，统计字段特别多、长度更长，
-    // 但缺 thor / wskey —— 插件按「新的更长」把它存下来，就把完整的盖掉了。
-    // 这种情况重抓是没用的，得**换抓取来源**（见下面的改法）。
+    // 2026-12-10 纠正补丁十：缺 thor/wskey **不是** 1001 的原因。
+    // 硬证据：青龙面板的 jd_checkCookie.ts 只用 pt_key=app_open…; pt_pin=…
+    // 两个字段（没有 thor/wskey）打 me-api 就返回 retcode=0。
+    // 真正相关的是 pt_key 本身：签发端（app_open=App票 / AAJ=网页票）、新鲜度。
+    // p.3.cn 是公开查价接口，未登录也会吐一堆统计 Cookie 和 pt_key，
+    // 那种 pt_key 是游客态/无效的 —— 缺 thor/wskey 只是「这不像登录态」的标志，
+    // 不是因果。诊断改为看 pt_key 前缀和字段组合，并给出可靠改法。
     const comp = cookieCompleteness(raw)
+    const pkVal = (String(raw || '').match(/(?:^|;\s*)pt_key=([^;]+)/) || [])[1] || ''
+    const pkKind = !pkVal ? '无 pt_key'
+      : /^app_open/.test(pkVal) ? 'app_open（App 登录票）'
+        : /^AAJ/.test(pkVal) ? 'AAJ（网页登录票）'
+          : '其他前缀(' + pkVal.slice(0, 6) + ')'
+    const pkVague = pkVal && !/^(app_open|AAJ)/.test(pkVal)
     const lack = comp.missing.filter((f) => f === 'thor' || f === 'wskey')
-    if (lack.length) {
+    parts.push(
+      `Cookie 诊断：pt_key=${pkKind}${pkVal ? '，' + pkVal.length + ' 字符' : ''}；` +
+        `字段有 ${comp.has.join('/') || '无'}${lack.length ? '，缺 ' + lack.join('、') : ''}`,
+    )
+    if (!pkVal) {
+      parts.push(`这串没有 pt_key → me-api 必然 1001。请在京东 App 登录状态下重新抓（确认 App 里是已登录的）`)
+    } else if (pkVague) {
       parts.push(
-        `⚠️ 这串缺登录态字段 ${lack.join('、')}（有 ${comp.has.join('/')}）→ 这才是 1001 的原因，不是过期。` +
-          `多半是 Loon 抓到了 p.3.cn（查价接口）的 Cookie：那个域统计字段多、长度更长，` +
-          `但不带登录态字段，插件按「新的更长」把它存下来，就把完整的盖掉了。` +
-          `改法：① 在京东 App 里进「我的」→ 点京豆那一栏（会走 api.m.jd.com，Cookie 才完整）；` +
-          `② 或者把 Jd.lpx 里的 p.3.cn 和 item.m.jd.com 两行注释掉，只留 bean/me-api/api.m.jd.com`,
+        `pt_key 前缀不像有效登录票（既非 app_open 也非 AAJ）→ 多半是 Loon 抓到了 p.3.cn 查价接口的游客态串。` +
+          `改法：在京东 App 里进「我的」→ 点京豆那一栏，让 Loon 抓 api.m.jd.com 的请求头`,
+      )
+    } else {
+      parts.push(
+        `pt_key 是登录票格式但仍 1001 → 大概率是这张票已过期/被风控，或在 App 里退出登录后抓到了旧串。` +
+          `改法：在京东 App 里退出再重新登录一次，然后进「我的」→ 点京豆栏重新抓`,
       )
     }
 
