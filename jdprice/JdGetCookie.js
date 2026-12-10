@@ -1,84 +1,106 @@
 // Loon 抓京东 Cookie（配合 Scripting 的京东价格监控、京东京豆小组件用）
 // 拦截京东 App 的请求，把请求头里的 Cookie 存到 $persistentStore，
 // 小组件会从 BoxJs 读这个 Cookie，不用在小组件里填账号密码。
-// 用法：把这个文件传到 GitHub，拿到 raw 地址，填到
-// Jd.lpx 的 script-path 里；Loon 里启用插件后，
-// 打开京东 App 刷一次商品页，就会收到抓取成功的通知。
 //
-// 注意：通知只在 Cookie 变了的时候才弹一次，没变就不弹，
-// 没提示不等于插件没工作。
+// 【重要】这个文件必须传到 GitHub，覆盖 raw 地址指向的那份，
+// Loon 插件才会用到新代码。只改本地文件不会生效！
 //
 // 拦哪些地址（见 Jd.lpx）：
-//   p.3.cn / item.m.jd.com —— 查价的请求（原来就有的）
-//   bean.m.jd.com —— 京豆明细页（京豆明细接口只认这个域发过去的 Cookie）
-//   me-api.jd.com —— 京豆总数接口
-//   api.m.jd.com/client.action —— 京东 App 的主接口，
-//     京豆明细页新版可能走这里而不是 bean.m.jd.com，
-//     所以也拦上，App 里随便刷刷就能抓到。
+//   p.3.cn / item.m.jd.com —— 查价的请求
+//   bean.m.jd.com / me-api.jd.com / api.m.jd.com / wq.jd.com
+//     —— 京东 App 里点「我的」→「京豆」时走的地址，都拦上。
 //
-// **2026-12-09 修了一个把京豆小组件弄坏的 bug**：
-// 旧版判「要不要覆盖」的条件里有 `cookie.length > old.length`（新的更长就存）。
-// 但 **p.3.cn（查价接口）的 Cookie 统计字段特别多**（__jda / __jdv / shshshfpb /
-// shshshs / __jdb / __jdc …），长度反而更长，**却不带登录态字段 thor / wskey**。
-// 于是打开一次 App 刷个商品页，残缺的 p.3.cn Cookie 就把完整的盖掉了 ——
-// 京豆接口（me-api）立刻回 `retcode=1001 not login`，和「Cookie 过期了」一模一样。
-// 用户当时的症状是「初版能用，改了很多版本后就不行了」，实际就是这个覆盖逻辑干的。
+// —— 2026-12-10 这次改了什么 ——
+// 上一版犯了两个错，导致「在 App 里点京豆那一栏，一点提示都没有」：
+//  1. 加了 `pt_key=` 作为硬门槛。但京东 App 原生请求的 Cookie 里
+//     带的是 thor / wskey / pin，pt_key 是网页版登录态，
+//     App 请求往往没有 —— 结果整个脚本被过滤掉，静默不执行。
+//  2. 通知绑在「分数变高」上，抓到的串不比旧串完整就一声不吭。
+//     用户在 App 里点京豆栏，要的就是一句「抓到了」的确认。
 //
-// 现在改成按**登录态完整度**判断，不再看长度：
-// 缺 thor / wskey 的串一律不覆盖已有的完整串。
+// 现在：
+//  - 识别放宽：pt_key / pt_pin / pin / thor / wskey 有任意一个就算登录 Cookie
+//  - 保存策略：带 thor / wskey 的（App 登录态）优先；
+//    p.3.cn 那种又长又没登录字段的统计串不覆盖完整串
+//  - 每次抓到都给一条通知（20 秒节流防刷屏），串没变也提示「已确认」
+//    并在通知里写明这次抓到的串缺什么字段，方便判断京豆能不能用。
 
 const KEY = 'jd_cookie'
 const KEY_BOXJS = '@JD.cookie'
+const KEY_LAST_TIP = 'jd_cookie_last_tip'
 
-function ptKey(cookie) {
-  const m = cookie.match(/(?:^|;\s*)pt_key=([^;]+)/)
+function field(cookie, name) {
+  const m = cookie.match(new RegExp('(?:^|;\\s*)' + name + '=([^;]+)'))
   return m ? m[1] : ''
 }
 
-// 登录态完整度：thor / wskey 是京东登录态真正认的字段，pt_key/pt_pin 只是基础。
-// 缺了 thor/wskey，me-api 会回 1001 not login —— 看起来像过期，其实是串不完整。
-function completeness(cookie) {
-  let score = 0
-  if (/(?:^|;\s*)pt_key=[^;]+/.test(cookie)) score += 2
-  if (/(?:^|;\s*)(?:pt_pin|pin)=[^;]+/.test(cookie)) score += 1
-  if (/(?:^|;\s*)thor=[^;]+/.test(cookie)) score += 3
-  if (/(?:^|;\s*)wskey=[^;]+/.test(cookie)) score += 3
-  return score
+// 登录 Cookie 识别：任意一个登录态字段存在就算。
+// 千万别用 pt_key 当硬门槛 —— App 的原生请求没有它。
+function hasLogin(cookie) {
+  return !!(
+    field(cookie, 'pt_key') ||
+    field(cookie, 'pt_pin') ||
+    field(cookie, 'pin') ||
+    field(cookie, 'thor') ||
+    field(cookie, 'wskey')
+  )
+}
+
+// 京豆接口（me-api）真正认的是 App 登录态 thor / wskey。
+// p.3.cn 查价接口抓到的串统计字段一大堆（__jda/__jdv/shshshfpb…），
+// 长度很长却没有 thor/wskey，让它覆盖完整串京豆就会回 1001 not login。
+function isAppSession(cookie) {
+  return !!(field(cookie, 'thor') || field(cookie, 'wskey'))
 }
 
 if (typeof $request !== 'undefined' && $request.headers) {
   const cookie = $request.headers.Cookie || $request.headers.cookie
-  // 京东登录后的 Cookie 里一般有 pin= 或 thor=，只存这种，
-  // 避免把没登录的空 Cookie 存进去
-  if (
-    cookie &&
-    cookie.length > 20 &&
-    (cookie.indexOf('pin=') > -1 || cookie.indexOf('thor=') > -1)
-  ) {
+
+  if (cookie && cookie.length > 20 && hasLogin(cookie)) {
     const old = $persistentStore.read(KEY) || ''
-    const newScore = completeness(cookie)
-    const oldScore = old ? completeness(old) : -1
-    // 别拿不完整的 Cookie 把好的盖掉（这是 2026-12-09 修的核心）：
-    //   没存过 → 存；
-    //   换号/重新登录了（pt_key 变了）→ 存；
-    //   新的登录态字段更全（分数更高）→ 存。
-    // **不再看长度** —— p.3.cn 的 Cookie 更长但缺 thor/wskey，
-    // 按长度判会把完整的盖掉，京豆接口就再也拉不到了。
+    const account = field(cookie, 'pt_pin') || field(cookie, 'pin') || ''
+    const oldAccount = old ? (field(old, 'pt_pin') || field(old, 'pin')) : ''
+    const newIsApp = isAppSession(cookie)
+    const oldIsApp = old ? isAppSession(old) : false
+
+    // 要不要覆盖：
+    //  没存过 / 换号了 / 新串带 thor|wskey / 旧串本来就不是 App 登录态 → 存
+    //  只有一种情况不存：旧串已是 App 登录态，新串却不带 thor/wskey
+    //  （典型的就是 p.3.cn 的统计串，绝不能让它盖掉完整登录态）
     const shouldSave =
       !old ||
-      ptKey(cookie) !== ptKey(old) ||
-      newScore > oldScore
+      account !== oldAccount ||
+      newIsApp ||
+      !oldIsApp
     if (shouldSave && old !== cookie) {
       $persistentStore.write(cookie, KEY)
       $persistentStore.write(cookie, KEY_BOXJS)
-      // 抓到的串缺登录态字段时提醒一下：这种串京豆接口不认，
-      // 但用户可能以为「抓到了就好了」，白等一整天。
+    }
+
+    // 每次抓到登录 Cookie 都反馈一次，串没变也说「已确认」。
+    // 20 秒节流，避免刷商品页时通知轰炸。
+    const now = Date.now()
+    const last = parseInt($persistentStore.read(KEY_LAST_TIP) || '0', 10)
+    if (now - last > 20000) {
+      $persistentStore.write(String(now), KEY_LAST_TIP)
       const lack = []
-      if (!/(?:^|;\s*)thor=[^;]+/.test(cookie)) lack.push('thor')
-      if (!/(?:^|;\s*)wskey=[^;]+/.test(cookie)) lack.push('wskey')
-      const tip = lack.length
-        ? '（缺 ' + lack.join('、') + '，京豆接口可能不认：进「我的」点京豆那一栏重抓）'
-        : '小组件下次刷新就能用了'
+      if (!field(cookie, 'thor')) lack.push('thor')
+      if (!field(cookie, 'wskey')) lack.push('wskey')
+      let pin = account
+      try { pin = decodeURIComponent(account) } catch (e) {}
+      const status = !old
+        ? '首次抓取，已写入'
+        : !shouldSave
+          ? '已有完整登录态，本次未覆盖'
+          : old !== cookie
+            ? '新 Cookie 已写入'
+            : 'Cookie 已确认（未变动）'
+      const tip =
+        (pin ? '账号：' + pin + '\n' : '') +
+        '状态：' + status + '\n' +
+        (lack.length
+          ? '缺 ' + lack.join('、') + '，京豆若失败请在 App 里多点几下京豆页'
+          : '登录态完整，京豆小组件可以刷新了')
       $notification.post('京东 Cookie 已抓取', '', tip)
     }
   }

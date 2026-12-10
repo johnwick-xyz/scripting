@@ -1,13 +1,15 @@
 #!name=京东 Cookie 抓取
-#!desc=打开京东 App 后，把 Cookie 写进 BoxJs，供 Scripting 京东价格监控、京东京豆小组件读取
+#!desc=打开京东 App 后，把 Cookie 写进 BoxJs，供 Scripting 京东价格监控、京东京豆小组件读取。点「我的」→「京豆」也能抓
 #!author=MJ
 
 [Script]
-#http-request ^https://p\.3\.cn/prices/mgets tag=京东Cookie, script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/jdprice/JdGetCookie.js, requires-body=false
-#http-request ^https://item\.m\.jd\.com/product/ tag=京东Cookie, script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/jdprice/JdGetCookie.js, requires-body=false
-http-request ^https://bean\.m\.jd\.com/ tag=京东Cookie, script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/jdprice/JdGetCookie.js, requires-body=false
-http-request ^https://me-api\.jd\.com/user_new/info/GetJDUserInfoUnion tag=京东Cookie, script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/jdprice/JdGetCookie.js, requires-body=false
-http-request ^https://api\.m\.jd\.com/client\.action tag=京东Cookie, script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/jdprice/JdGetCookie.js, requires-body=false
+# 一条规则覆盖查价 + 京东 App 各页面（含「我的」→「京豆」）：
+#  - p.3.cn / item.m.jd.com  查价、商品页
+#  - bean.m.jd.com          京豆明细页
+#  - me-api.jd.com          用户信息 / 京豆总数
+#  - api.m.jd.com           App 主接口（client.action 等），京豆页新版走这里
+#  - wq.jd.com              App 部分资产接口
+http-request ^https://(p\.3\.cn|pm\.3\.cn|item\.m\.jd\.com|bean\.m\.jd\.com|me-api\.jd\.com|api\.m\.jd\.com|wq\.jd\.com) tag=京东Cookie, script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/jdprice/JdGetCookie.js, requires-body=false
 
 [MITM]
-hostname = p.3.cn, pm.3.cn, item.m.jd.com, bean.m.jd.com, me-api.jd.com, api.m.jd.com
+hostname = p.3.cn, pm.3.cn, item.m.jd.com, bean.m.jd.com, me-api.jd.com, api.m.jd.com, wq.jd.com
