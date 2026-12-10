@@ -30,6 +30,28 @@
 const KEY = 'jd_cookie'
 const KEY_SOURCE = 'jd_cookie_source'
 const KEY_LAST_TIP = 'jd_cookie_last_tip'
+// App 真实请求特征：UA 里带 App 版本和设备 uuid，京东会拿它跟 Cookie 里的
+// 设备指纹（__jda / whwswswws）对。对不上就判未登录 —— 见下面 capture 段的注释。
+const KEY_UA = 'jd_app_ua'
+const KEY_EID = 'jd_app_eid'
+
+// 写一个 key：先写 Loon 的存储（BoxJs 读接口底层就是读这里），
+// 再走一次 BoxJs 官方写接口做双保险，失败也不管。
+function storeKey(k, v) {
+  try {
+    $persistentStore.write(v, k)
+  } catch (e) {}
+  try {
+    $httpClient.post(
+      {
+        url: 'http://boxjs.com/api/saveData',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: k, val: v }),
+      },
+      function () {},
+    )
+  } catch (e) {}
+}
 
 function field(cookie, name) {
   const m = String(cookie || '').match(new RegExp('(?:^|;\\s*)' + name + '=([^;]+)'))
@@ -72,6 +94,26 @@ if (typeof $request !== 'undefined' && $request.headers) {
   const hdrs = $request.headers
   const cookie = hdrs.Cookie || hdrs.cookie
   const url = $request.url || ''
+
+  // ---------- 顺手记录 App 真实的请求特征 ----------
+  // 为什么需要：同一串 Cookie，京东 App 自己在用（通知里「来源：me-api.jd.com」
+  // 就是 App 发的请求），我们从 Scripting 发过去却一直 retcode=1001。
+  // 串完整、设备字段齐全、请求头也确认送达了 —— 那差别只能出在「请求特征」上。
+  // 最典型的是 UA：京东 App 的 UA 长这样
+  //   jdapp;iPhone;13.2.0;15.0;network/wifi;...;uuid_xxx;...
+  // 里面带 App 版本和设备 uuid，服务器会把它跟 Cookie 里的设备指纹对。
+  // 我们之前一直用写死的 `jdapp;iPhone;10.1.2;...`，版本和设备都对不上。
+  // 这里把真实的 UA（以及 x-api-eid-token）存下来，给小组件抄。
+  const appUa = hdrs['User-Agent'] || hdrs['user-agent'] || ''
+  if (appUa && /jdapp/i.test(appUa) && appUa !== ($persistentStore.read(KEY_UA) || '')) {
+    storeKey(KEY_UA, appUa)
+  }
+  const eid = hdrs['x-api-eid-token'] || hdrs['X-Api-Eid-Token'] || ''
+  if (eid && eid !== ($persistentStore.read(KEY_EID) || '')) {
+    storeKey(KEY_EID, eid)
+  }
+  // 接口地址里带不带签名参数，决定「要不要 h5st」这个方向成不成立
+  const hasH5st = /[?&]h5st=/.test(url)
 
   if (cookie && cookie.length > 20 && hasLogin(cookie)) {
     const old = $persistentStore.read(KEY) || ''
@@ -139,6 +181,9 @@ if (typeof $request !== 'undefined' && $request.headers) {
         '字段：' + fields + '\n' +
         '长度：本次 ' + cookie.length + ' / 已存 ' + (old ? old.length : 0) + ' 字符\n' +
         '设备字段：' + (dev.length ? dev.join(', ') : '没有（⚠️ 缺 __jda 这类，服务器可能不认）') + '\n' +
+        'App 特征：UA=' + (appUa ? appUa.split(';').slice(0, 3).join(';') : '无') +
+        '｜eid=' + (eid ? '有' : '无') +
+        '｜h5st=' + (hasH5st ? '有' : '无') + '\n' +
         '状态：' + status
       $notification.post('京东 Cookie 已抓取', '', body)
     }
