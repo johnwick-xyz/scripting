@@ -28,6 +28,8 @@ import {
   getBoxJsCookie,
   cookieSig,
   cookieCompleteness,
+  loadAppProfile,
+  appProfileLabel,
   normalizeCookie,
   cookieInfo,
   cookieFlavor,
@@ -306,6 +308,11 @@ function App() {
   async function checkCookies() {
     setDiag('检查中…')
     const rows: string[] = []
+    // 先抄 App 真实 UA：有它才有「App真头」这一套请求头可试。
+    await loadAppProfile(1500)
+    rows.push(
+      `App 真头：${appProfileLabel() || '没记到（Loon 通知里「App 特征：UA=…」有值才说明记到了）'}`,
+    )
     let input = String(cookie || '').trim()
     const stored = getStoredCookie()
     const fromBoxJs = await getBoxJsCookie(2000)

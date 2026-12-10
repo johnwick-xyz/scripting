@@ -544,6 +544,55 @@ export function getBoxJsCookie(ms = 1500): Promise<string> {
   })
 }
 
+// ---- App 真实请求特征（UA / x-api-eid-token） ----
+//
+// 2026-12-10，拿到关键对照之后加的。
+// 同一串 Cookie：京东 App 自己调 me-api.jd.com 是正常的（Loon 通知里「来源：me-api.jd.com」
+// 就是 App 发出的请求），我们拿同一串从 Scripting 发过去却一直 retcode=1001。
+// 而串是完整的（2875 字符）、设备字段 __jda/__jdv/shshshfpb 都在、请求头也确认送达了，
+// 那差别只剩「请求特征」这一项。
+//
+// 最可能是 UA：App 的 UA 长这样
+//   jdapp;iPhone;13.2.0;15.0;network/wifi;...;uuid_xxx;...
+// 里面带 App 版本号和设备 uuid，服务器会拿它跟 Cookie 里的设备指纹对，
+// 对不上就判未登录——和「票过期」长得一模一样。
+// 我们之前一直用写死的 `jdapp;iPhone;10.1.2;...`，版本和设备都对不上。
+//
+// 现在由 Loon 抓取脚本把 App 真实的 UA / eid 写进 BoxJs（key: jd_app_ua / jd_app_eid），
+// 这里读出来，优先用这套「真头」去请求。
+let APP_UA = ''
+let APP_EID = ''
+
+export async function loadAppProfile(ms = 1200): Promise<void> {
+  if (APP_UA) return
+  try {
+    const [u, e] = await Promise.all([
+      readBoxJs('http://boxjs.com/query/data/jd_app_ua', ms),
+      readBoxJs('http://boxjs.com/query/data/jd_app_eid', ms),
+    ])
+    if (u && /jdapp/i.test(u)) APP_UA = u.trim()
+    if (e) APP_EID = e.trim()
+  } catch (e) {}
+  // 存本地一份：BoxJs 一时问不到时，还能用上一次抄下来的
+  try {
+    if (APP_UA) Storage.set('jd_app_ua_local', APP_UA, { shared: true })
+    if (APP_EID) Storage.set('jd_app_eid_local', APP_EID, { shared: true })
+  } catch (e) {}
+  if (!APP_UA) {
+    try {
+      const u: any = Storage.get('jd_app_ua_local', { shared: true })
+      if (typeof u === 'string' && /jdapp/i.test(u)) APP_UA = u
+      const e: any = Storage.get('jd_app_eid_local', { shared: true })
+      if (typeof e === 'string') APP_EID = e
+    } catch (e) {}
+  }
+}
+
+// 自检里显示用：只取 UA 前三段（jdapp;iPhone;13.2.0）
+export function appProfileLabel(): string {
+  return APP_UA ? APP_UA.split(';').slice(0, 3).join(';') : ''
+}
+
 // 取用户信息（京豆总数）的主接口。
 //
 // **2026-12-09 补丁九（纠正补丁八的错误结论）**：
@@ -606,7 +655,23 @@ function headerSets(cookie: string, referer: string, origin?: string): { label: 
     'Accept-Language': 'zh-CN,zh;q=0.9',
   }
   if (cookie) base.Cookie = cookie
+  // App 真头排第一：如果 Loon 记到了 App 真实的 UA（带版本 + 设备 uuid），
+  // 这套头最可能被服务器认——因为京东自己就是这个 App 在调接口。
+  const real: { label: string; headers: any } | null = APP_UA
+    ? {
+        label: 'App真头',
+        headers: {
+          Accept: '*/*',
+          'Accept-Language': 'zh-cn',
+          'User-Agent': APP_UA,
+          Referer: REFERER_ME,
+          ...(APP_EID ? { 'x-api-eid-token': APP_EID } : {}),
+          ...(cookie ? { Cookie: cookie } : {}),
+        },
+      }
+    : null
   return [
+    ...(real ? [real] : []),
     {
       // 2026-12-10：第一套直接用青龙逐字相同的配置（zh-cn + 完整 Referer）。
       // 这是社区脚本实测能让 app_open 票通过 me-api 的唯一组合。
@@ -1189,6 +1254,10 @@ export async function fetchBeanAuto(opts?: {
   const variantMs = (opts && opts.variantMs) || 3000
   const preferBoxJs = !!(opts && opts.preferBoxJs)
   const extra = normalizeCookie(String((opts && opts.extraCookie) || ''))
+
+  // 先把 App 真实的 UA 抄过来（BoxJs 里有「jd_app_ua」才会生效）。
+  // 上限 1.2 秒，拿不到就算了，退回写死的那几下头。
+  await loadAppProfile(Math.min(boxjsMs, 1200))
 
   const local = getStoredCookie()
   let boxjsCookie = ''
