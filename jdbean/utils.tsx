@@ -1035,15 +1035,21 @@ export async function fetchBean(
     // 补丁九：把「试过哪些端点」摆出来。上一轮就是因为只试了一个端点、
     // 又把 APP 态判死刑，才让人以为「重抓一百遍也没用」。
     const epNote = triedNotes.length > 1 ? `；试过端点：${triedNotes.join(' / ')}` : ''
-    // 补丁十：缺登录态字段（thor/wskey）是 1001 的头号真凶 —— Loon 抓到 p.3.cn 的
-    // Cookie 会把完整的盖掉。这种情况重抓没用，得换抓取来源。
+    // 2026-12-10 纠正：删掉「缺 thor/wskey 是 1001 真因」那段错误诊断。
+    // 青龙只用 pt_key=app_open…; pt_pin=… 两个字段（无 thor/wskey）就能让 me-api 返回 0。
+    // 改成报 pt_key 前缀 —— 是有效登录票(app_open/AAJ)却仍 1001，就是票过期/被风控，
+    // 要在京东 App 里退出重登换一张新票；前缀异常才多半是 p.3.cn 游客废票。
     const comp = cookieCompleteness(cookie)
-    const lack = comp.missing.filter((x) => x === 'thor' || x === 'wskey')
-    const compNote = lack.length
-      ? `；⚠️ 这串缺登录态字段 ${lack.join('、')}（有 ${comp.has.join('/')}）→ 多半是 Loon 抓到了 p.3.cn 的 Cookie，` +
-        `那个域不带登录态字段但更长，把完整的盖掉了。改法：在京东 App 里进「我的」→ 点京豆那一栏（走 api.m.jd.com），` +
-        `或把 Jd.lpx 里 p.3.cn / item.m.jd.com 两行注释掉`
-      : ''
+    const pkVal = (String(cookie || '').match(/(?:^|;\s*)pt_key=([^;]+)/) || [])[1] || ''
+    const pkKind = !pkVal ? '无 pt_key'
+      : /^app_open/.test(pkVal) ? 'app_open（App登录票）'
+        : /^AAJ/.test(pkVal) ? 'AAJ（网页登录票）'
+          : '前缀异常(' + pkVal.slice(0, 6) + ')'
+    const compNote =
+      `；Cookie 诊断：pt_key=${pkKind}${pkVal ? '，' + pkVal.length + ' 字符' : ''}，字段有 ${comp.has.join('/') || '无'}` +
+      (/^(app_open|AAJ)/.test(pkVal)
+        ? ' → 这是有效登录票格式却仍 1001，说明票已过期/被风控，请在京东 App 退出重新登录后再抓'
+        : ' → 票格式可疑，多半抓到了 p.3.cn 的游客态串，进「我的」→ 点京豆栏重抓')
     throw new Error(
       '京豆总数拉取失败：' +
         meNote +
