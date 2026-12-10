@@ -162,8 +162,19 @@ export function slimCookie(raw: string): string {
   const key = pick('pt_key')
   const pin = pick('pt_pin')
   if (!key || !pin) return ''
+  // **补丁十**：必须保留 thor / wskey。
+  // 旧版只留 pt_key/pt_pin（外加 wskey），把 **thor 删掉了** ——
+  // 而 thor 恰恰是京东登录态真正认的字段之一，删了它精简版必然 1001，
+  // 等于白打一次请求。精简的目的是「去掉两个 pt_key 的干扰」，
+  // 不是「删掉登录态」，所以登录态字段一个都不能少。
+  const parts = [`pt_key=${key}`, `pt_pin=${pin}`]
+  const thor = pick('thor')
+  if (thor) parts.push(`thor=${thor}`)
   const wskey = pick('wskey')
-  return `pt_key=${key}; pt_pin=${pin}` + (wskey ? `; wskey=${wskey}` : '')
+  if (wskey) parts.push(`wskey=${wskey}`)
+  const pin2 = pick('pin')
+  if (pin2 && pin2 !== pin) parts.push(`pin=${pin2}`)
+  return parts.join('; ')
 }
 
 // 一眼看清这串 Cookie 到底是什么：整理前后多长、有没有 pt_key/pt_pin、
@@ -271,6 +282,8 @@ export function cookieInfo(raw: string): string {
   if (fl.kind === 'app') parts.push('APP态 Cookie（先试 APP 场景接口）')
   else if (fl.kind === 'web') parts.push('网页态 Cookie')
   else if (fl.why) parts.push(fl.why)
+  // 补丁十：登录态完整度 —— 缺 thor/wskey 才是「1001 not login」的真凶
+  parts.push(cookieCompletenessNote(before))
   if (flags.length) parts.push(flags.join('、'))
   return parts.join('，')
 }
@@ -334,11 +347,74 @@ export function getStoredCookie(): string {
   return ''
 }
 
+// ---- Cookie 完整度 ----
+//
+// **2026-12-09 补丁十：这是「初版能通、现在不通」的真正原因。**
+//
+// 用户确认：初版（上个月中）是能正常拉京豆的，而且 Cookie 一直是 APP 抓的、没换过来源。
+// 也就是说「APP 态 Cookie 不能用」「少了 sceneval=2」这些推断**全都不成立**——
+// 初版和现在用的是**同一个 URL、同一套 headers**（`?isLogin=1` + H5 UA + Cookie）。
+//
+// 真凶是 Loon 抓取插件 `JdGetCookie.js` 的覆盖逻辑：它拦了 5 个域名
+// （p.3.cn / item.m.jd.com / bean.m.jd.com / me-api.jd.com / api.m.jd.com），
+// 存不存的判据是「pt_key 变了 / 新的更长 / 新的有 thor 而旧的没有」。
+// 而用户实际抓到的是 **p.3.cn（查价接口）** —— 那个域的 Cookie 统计字段特别多
+// （__jda / __jdv / shshshfpb / shshshs / __jdb …），**长度反而更长，但缺登录态字段**
+// （thor / wskey）。于是「新的更长」这条判据成立，**残缺的 p.3.cn Cookie 把完整的盖掉了**。
+//
+// 京东登录态真正认的是 thor / wskey / pin 这几个字段（`pt_key` 只是其中一环）。
+// 缺了它们，me-api 就回 `retcode=1001 not login` —— 和「Cookie 过期了」长得一模一样。
+//
+// 所以这里给 Cookie 打一个「登录态完整度」分，优先用完整的那串；
+// 判据不是长度，而是**有没有登录态字段**。
+const LOGIN_FIELDS = ['thor', 'wskey', 'pin', 'pt_pin', 'pt_key'] as const
+
+export function cookieCompleteness(raw: string): { score: number; missing: string[]; has: string[] } {
+  const c = normalizeCookie(String(raw || ''))
+  if (!c) return { score: 0, missing: [...LOGIN_FIELDS], has: [] }
+  const has: string[] = []
+  const missing: string[] = []
+  for (const f of LOGIN_FIELDS) {
+    // pin 和 pt_pin 是同一个东西的两种写法，算一个
+    if (new RegExp('(?:^|; )' + f + '=[^;]+').test(c)) has.push(f)
+    else missing.push(f)
+  }
+  // pt_key/pt_pin 是基础（缺了根本没法用），thor/wskey 才是登录态强弱的关键
+  let score = 0
+  if (has.includes('pt_key')) score += 2
+  if (has.includes('pt_pin') || has.includes('pin')) score += 1
+  if (has.includes('thor')) score += 3
+  if (has.includes('wskey')) score += 3
+  return { score, missing, has }
+}
+
+// 一句话说明这串 Cookie 缺什么，给自检和报错用。
+export function cookieCompletenessNote(raw: string): string {
+  const { score, missing, has } = cookieCompleteness(raw)
+  if (!has.includes('pt_key')) return '缺 pt_key'
+  if (score >= 8) return `登录态完整（${has.join('/')}）`
+  const lack = missing.filter((f) => f === 'thor' || f === 'wskey')
+  if (!lack.length) return `登录态基本完整（${has.join('/')}）`
+  return `⚠️ 登录态字段不全：缺 ${lack.join('、')}（有 ${has.join('/')}）`
+}
+
 // 抓到新的就写回共享域，价格那个小组件/App 也跟着用新的。
+//
+// **补丁十**：不能无脑覆盖。Loon 抓到的可能是 p.3.cn 那种「更长但缺 thor/wskey」的残缺串，
+// 盖掉完整的就等于把登录态弄丢了。这里只在**新串不比旧串差**时才写。
 export function saveSharedCookie(cookie: string): void {
   const s = normalizeCookie(cookie)
   if (!s) return
   try {
+    const old = String(Storage.get('jd_cookie', { shared: true }) || '')
+    if (old) {
+      const a = cookieCompleteness(old)
+      const b = cookieCompleteness(s)
+      // 新的完整度更低 → 不写（宁可留着旧的完整串）
+      if (b.score < a.score) return
+      // 完整度一样但旧串更长 → 多半是 p.3.cn 那种统计字段堆出来的，不写
+      if (b.score === a.score && s.length < old.length) return
+    }
     Storage.set('jd_cookie', s, { shared: true })
   } catch (e) {}
 }
@@ -937,10 +1013,20 @@ export async function fetchBean(
     // 补丁九：把「试过哪些端点」摆出来。上一轮就是因为只试了一个端点、
     // 又把 APP 态判死刑，才让人以为「重抓一百遍也没用」。
     const epNote = triedNotes.length > 1 ? `；试过端点：${triedNotes.join(' / ')}` : ''
+    // 补丁十：缺登录态字段（thor/wskey）是 1001 的头号真凶 —— Loon 抓到 p.3.cn 的
+    // Cookie 会把完整的盖掉。这种情况重抓没用，得换抓取来源。
+    const comp = cookieCompleteness(cookie)
+    const lack = comp.missing.filter((x) => x === 'thor' || x === 'wskey')
+    const compNote = lack.length
+      ? `；⚠️ 这串缺登录态字段 ${lack.join('、')}（有 ${comp.has.join('/')}）→ 多半是 Loon 抓到了 p.3.cn 的 Cookie，` +
+        `那个域不带登录态字段但更长，把完整的盖掉了。改法：在京东 App 里进「我的」→ 点京豆那一栏（走 api.m.jd.com），` +
+        `或把 Jd.lpx 里 p.3.cn / item.m.jd.com 两行注释掉`
+      : ''
     throw new Error(
       '京豆总数拉取失败：' +
         meNote +
         scNote +
+        compNote +
         epNote +
         altNote +
         '。注意：京豆接口必须登录才能拉，和价格那个不一样，价格不用 Cookie 也能拉。',
@@ -1155,29 +1241,47 @@ export async function fetchBeanAuto(opts?: {
   }
 
   // 第一批：优先的那串（有输入框就用输入框，不去先等 BoxJs 那 1.5 秒）
+  //
+  // **补丁十**：本地那串如果是残缺的（缺 thor/wskey，Loon 从 p.3.cn 抓的），
+  // 就别拿它当第一枪 —— 注定 1001，白打一次还烧风控额度。
+  // 这种情况下**一开始就问 BoxJs**（那里可能有完整的），让完整度排序真正起作用。
+  const localComp = cookieCompleteness(local)
+  const localIsWeak = !!local && localComp.score < 6
   if (extra) pushPair(extra, '输入框')
-  if (preferBoxJs && !extra) {
+  if ((preferBoxJs && !extra) || (localIsWeak && !extra)) {
     pushPair(await askBoxJs(boxjsMs), 'BoxJs')
     pushPair(local, '共享域')
   }
-  if (!preferBoxJs) {
+  if (!preferBoxJs && !localIsWeak) {
     pushPair(local, '共享域')
     if (!queue.length) pushPair(await askBoxJs(boxjsMs + 500), 'BoxJs')
   }
 
-  let i = 0
+  // 补丁十：候选按「登录态完整度」排序，而不是按来源。
+  // 缺 thor/wskey 的串（多半是 Loon 从 p.3.cn 抓的）注定 1001，
+  // 排在前面只会白打一次请求、还烧风控额度。
+  //
+  // 用「已试过」集合驱动循环，而不是下标 i：这样补进新候选后重排，
+  // 已试过的不会被重复打，没试过的按完整度从高到低试。
+  const sortQueue = () => {
+    queue.sort((x, y) => cookieCompleteness(y).score - cookieCompleteness(x).score)
+  }
+  const triedSet = new Set<string>()
   let refilled = false
   while (true) {
-    if (i >= queue.length) {
+    sortQueue()
+    const next = queue.find((c) => !triedSet.has(c))
+    if (!next) {
       // 第一批都不行，才补第二批（BoxJs + 本地），指纹重复的不会重复进队
       if (refilled) break
       refilled = true
       if (!boxjsAsked) pushPair(await askBoxJs(boxjsMs), 'BoxJs')
       pushPair(local, '共享域')
-      if (i >= queue.length) break
+      if (!queue.some((c) => !triedSet.has(c))) break
+      continue
     }
-    const r = await tryCookie(queue[i])
-    i++
+    triedSet.add(next)
+    const r = await tryCookie(next)
     if (r) return r
   }
 
@@ -1323,6 +1427,22 @@ export async function probeCookie(cookie: string, timeoutMs = 8000): Promise<str
     else parts.push(`me-api 被拒：retcode=${r.rc}${r.msg ? ' ' + r.msg : ''}（${tag}）`)
     // 补丁九：把试过的端点都摆出来，避免再出现「只试了一个端点就下结论」
     if (epNotes.length > 1) parts.push(`试过端点：${epNotes.join(' / ')}`)
+
+    // **补丁十：缺登录态字段是 1001 的头号真凶，优先级高于下面所有推理。**
+    // Loon 抓到 p.3.cn（查价接口）的 Cookie 时，统计字段特别多、长度更长，
+    // 但缺 thor / wskey —— 插件按「新的更长」把它存下来，就把完整的盖掉了。
+    // 这种情况重抓是没用的，得**换抓取来源**（见下面的改法）。
+    const comp = cookieCompleteness(raw)
+    const lack = comp.missing.filter((f) => f === 'thor' || f === 'wskey')
+    if (lack.length) {
+      parts.push(
+        `⚠️ 这串缺登录态字段 ${lack.join('、')}（有 ${comp.has.join('/')}）→ 这才是 1001 的原因，不是过期。` +
+          `多半是 Loon 抓到了 p.3.cn（查价接口）的 Cookie：那个域统计字段多、长度更长，` +
+          `但不带登录态字段，插件按「新的更长」把它存下来，就把完整的盖掉了。` +
+          `改法：① 在京东 App 里进「我的」→ 点京豆那一栏（会走 api.m.jd.com，Cookie 才完整）；` +
+          `② 或者把 Jd.lpx 里的 p.3.cn 和 item.m.jd.com 两行注释掉，只留 bean/me-api/api.m.jd.com`,
+      )
+    }
 
     if (base.rc == null) {
       parts.push(`基准请求（不带 Cookie）${base.note} → 接口状态不明，结论待定，先别急着重抓`)
