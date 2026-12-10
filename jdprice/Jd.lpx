@@ -3,13 +3,19 @@
 #!author=MJ
 
 [Script]
-# 一条规则覆盖查价 + 京东 App 各页面（含「我的」→「京豆」）：
-#  - p.3.cn / item.m.jd.com  查价、商品页
-#  - bean.m.jd.com          京豆明细页
-#  - me-api.jd.com          用户信息 / 京豆总数
-#  - api.m.jd.com           App 主接口（client.action 等），京豆页新版走这里
-#  - wq.jd.com              App 部分资产接口
-http-request ^https://(p\.3\.cn|pm\.3\.cn|item\.m\.jd\.com|bean\.m\.jd\.com|me-api\.jd\.com|api\.m\.jd\.com|wq\.jd\.com) tag=京东Cookie, script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/jdprice/JdGetCookie.js, requires-body=false
+# 2026-12-10 第四轮：不再逐个猜域名，直接按京东全域匹配。
+#
+# 为什么改：用户反馈「点京豆那一栏没有任何通知」。之前是白名单（p.3.cn / api.m.jd.com /
+# me-api.jd.com / bean.m.jd.com / wq.jd.com），京东改版换域名、或者京豆那一栏走的是
+# 别的子域（ms.jr.jd.com、pp.jd.com、cdnware 之类），白名单一漏就是「毫无反应」，
+# 而且从外部完全看不出来。
+#
+# 现在匹配 *.jd.com 和 *.3.cn 下所有子域。脚本里只对「带登录字段」的 Cookie 才保存
+# （pt_key / pt_pin / pin / thor / wskey 任一），并按来源可信度排序，
+# 所以全域匹配不会把别处的游客 Cookie 写进来。
+#
+# [重要] script-path 后面带 ?v=5：Loon 对脚本有缓存，不加时间戳改了也不生效。
+http-request ^https?:\/\/([a-z0-9-]+\.)*(jd\.com|3\.cn) tag=京东Cookie, script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/jdprice/JdGetCookie.js?v=5, requires-body=false
 
 [MITM]
-hostname = p.3.cn, pm.3.cn, item.m.jd.com, bean.m.jd.com, me-api.jd.com, api.m.jd.com, wq.jd.com
+hostname = *.jd.com, *.3.cn
