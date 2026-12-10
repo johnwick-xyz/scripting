@@ -1,21 +1,24 @@
-#!name=京东 Cookie 抓取
-#!desc=打开京东 App 后，把 Cookie 写进 BoxJs，供 Scripting 京东价格监控、京东京豆小组件读取。点「我的」→「京豆」也能抓
+#!name=京东 Cookie 抓取 + 京豆数拦截
+#!desc=打开京东 App 后，把 Cookie 写进 BoxJs，并顺手截下京豆总数，供 Scripting 京东价格监控、京东京豆小组件读取
 #!author=MJ
 
 [Script]
+# —— 抓 Cookie ——
 # 2026-12-10 第四轮：不再逐个猜域名，直接按京东全域匹配。
-#
-# 为什么改：用户反馈「点京豆那一栏没有任何通知」。之前是白名单（p.3.cn / api.m.jd.com /
-# me-api.jd.com / bean.m.jd.com / wq.jd.com），京东改版换域名、或者京豆那一栏走的是
-# 别的子域（ms.jr.jd.com、pp.jd.com、cdnware 之类），白名单一漏就是「毫无反应」，
-# 而且从外部完全看不出来。
-#
-# 现在匹配 *.jd.com 和 *.3.cn 下所有子域。脚本里只对「带登录字段」的 Cookie 才保存
-# （pt_key / pt_pin / pin / thor / wskey 任一），并按来源可信度排序，
-# 所以全域匹配不会把别处的游客 Cookie 写进来。
-#
-# [重要] script-path 后面带 ?v=5：Loon 对脚本有缓存，不加时间戳改了也不生效。
-http-request ^https?:\/\/([a-z0-9-]+\.)*(jd\.com|3\.cn) tag=京东Cookie, script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/jdprice/JdGetCookie.js?v=5, requires-body=false
+# 之前是白名单（p.3.cn / api.m.jd.com / me-api.jd.com / bean.m.jd.com / wq.jd.com），
+# 京东改版换域名、或京豆那栏走了别的子域，白名单一漏就是「毫无反应」，外部还看不出来。
+# 现在匹配 *.jd.com 和 *.3.cn 全部子域；脚本里只对「带登录字段」的 Cookie 才保存
+# （pt_key / pt_pin / pin / thor / wskey 任一），所以不会把游客 Cookie 写进来。
+http-request ^https?:\/\/([a-z0-9-]+\.)*(jd\.com|3\.cn) tag=京东Cookie, script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/jdprice/JdGetCookie.js?v=8, requires-body=false
+
+# —— 截「京豆总数」（2026-12-10 加的，绕开认证问题）——
+# 小组件直连 me-api 取京豆数被挡死：Cookie 正常、请求头送达、三种端点全 1001、
+# 连跟 me-api 无关的 plogin islogin 也回 0，**退出重登之后仍然 1001**。
+# 这说明对方不接受「我们」这个客户端，不是票的问题。
+# 但京东 App 自己会调这个接口，响应里就有真实 beanNum —— 直接把它截下来存进 BoxJs。
+# 代价：只有打开京东 App（进「我的」）时才更新，京豆本来也不会自己变，够用。
+# requires-body 必须为 true，否则拿不到响应正文。
+http-response ^https://me-api\.jd\.com/user_new/info/GetJDUserInfoUnion tag=京东京豆数, script-path=https://raw.githubusercontent.com/johnwick-xyz/scripting/main/jdprice/JdCaptureBean.js?v=1, requires-body=true
 
 [MITM]
 hostname = *.jd.com, *.3.cn
