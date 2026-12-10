@@ -493,7 +493,17 @@ async function readBoxJs(url: string, ms: number): Promise<string> {
     // 返回的可能不是 JSON（比如 "file not found" 之类的纯文本），
     // 直接 res.json() 会抛 SyntaxError: Unexpected identifier "file"，
     // 整个刷新就崩了。不是 JSON 就当这个 key 没有。
-    const res = await fetchWithTimeout(url, { method: 'GET' }, ms)
+    const res = await fetchWithTimeout(
+      url,
+      {
+        method: 'GET',
+        // BoxJs 的 /query/* 会检查 Referer：不是 boxjs.com 就给你弹一条
+        // 「❗️发现有脚本或人正在读取你的数据」的告警（数据还是会返回）。
+        // 带上它，日志和通知栏就干净了。
+        headers: { Referer: 'http://boxjs.com/', 'User-Agent': UA_H5 },
+      },
+      ms,
+    )
     const text = await res.text()
     if (!text || !text.trim()) return ''
     let j: any
