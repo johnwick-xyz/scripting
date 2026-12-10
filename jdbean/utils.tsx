@@ -584,6 +584,12 @@ const UA_APP =
 const UA_PC =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
 
+// 青龙验证过的完整 Referer。jd_checkCookie.ts / faker3 都用这一串，
+// 配合只有 pt_key/pt_pin 的 App 票能让 me-api 返回 retcode=0。
+// 我们之前只发 `https://home.m.jd.com/`（短），是没跑通的原因之一。
+const REFERER_ME =
+  'https://home.m.jd.com/myJd/newhome.action?sceneval=2&ufc=&'
+
 function headerSets(cookie: string, referer: string, origin?: string): { label: string; headers: any }[] {
   const base: any = {
     Accept: 'application/json, text/plain, */*',
@@ -591,6 +597,18 @@ function headerSets(cookie: string, referer: string, origin?: string): { label: 
   }
   if (cookie) base.Cookie = cookie
   return [
+    {
+      // 2026-12-10：第一套直接用青龙逐字相同的配置（zh-cn + 完整 Referer）。
+      // 这是社区脚本实测能让 app_open 票通过 me-api 的唯一组合。
+      label: '青龙头',
+      headers: {
+        Accept: '*/*',
+        'Accept-Language': 'zh-cn',
+        'User-Agent': UA_H5,
+        Referer: REFERER_ME,
+        ...(cookie ? { Cookie: cookie } : {}),
+      },
+    },
     {
       label: 'H5头',
       headers: { ...base, 'User-Agent': UA_H5, Referer: referer, ...(origin ? { Origin: origin } : {}) },
