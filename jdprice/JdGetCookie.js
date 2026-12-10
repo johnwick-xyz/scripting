@@ -4,41 +4,32 @@
 // 所以小组件问 http://boxjs.com/query/data/jd_cookie 就能拿到这串。
 //
 // 【重要】改完要传到 GitHub 覆盖 raw 地址那份；Loon 对脚本有缓存，
-// 插件里 script-path 后面加个 ?v=4 之类的时间戳，否则手机上还是旧代码。
+// 插件里 script-path 后面加个 ?v=6 之类的时间戳，否则手机上还是旧代码。
 //
-// —— 2026-12-10 第三轮：修「一条通知都没有」 ——
-// 上一版把 $notification.post 挪进了 $httpClient 的回调，而那个回调在 $done({}) 之后才执行。
-// Loon 执行完 $done 会回收这次脚本的上下文，回调里的通知就没了——
-// 表现就是「点了京豆，什么提示都没有」。这是我的问题。
-// 现在拆成两条通知，互不依赖：
-//   1) 主通知：同步发，抓到那一瞬间就发出去，绝不等网络。
-//   2) 验票通知：单独一条，结果回来再发；它丢了也不影响主通知。
+// —— 2026-12-10 第四轮：修「永远不覆盖」的死锁 ——
+// 用户实测：通知里连续三条都是「已有更新的一票，本次未覆盖」，来源分别是
+// wq.jd.com / me-api.jd.com / mars.jd.com，pt_key 全是同一个 app_open（83 字符），
+// 而小组件拿库存那串打 me-api 一直 1001。
 //
-// 验票（第二条通知）回答那个一直分不清的问题：
-//   retcode=0    → 票是好的，问题 100% 在「票没送到小组件」
-//   retcode=1001 → 票确实不被认，去京东 App 退出重新登录，别再折腾插件
+// 原来判据是「pt_key 变了才覆盖」。可现实是：**京东这一版下发的 pt_key 一直是同一个**，
+// 于是每次都判定「不用覆盖」——库存里那串哪怕残缺、哪怕少字段，也永远改不掉。
+// 这就是「明明抓到了新票，服务器却一直不认」的真凶：救命的更新被自己的判据挡在门外。
 //
-// 保存策略（以「新鲜 pt_key 优先」为准）：
-//  - 没存过 → 存
-//  - pt_key 变了（重新登录/换了新票）→ 存，最新的优先
-//  - pt_key 一样、但这次来自更「登录态」的域名（api/me/bean/wq）→ 存（补全字段）
-//  - 其余情况不覆盖，但仍弹通知说「已确认」
+// 现在放宽为「新的不比旧的差、且明显更完整（长 20 字符以上）就覆盖」：
+//  - 来源一样或更可信（rank >= 旧的）
+//  - 新串比旧串长 20 字符以上
+// 两个条件同时满足才覆盖，所以 p.3.cn 那种「很长但缺登录态」的串（rank 只有 1）
+// 依然进不来。
+//
+// —— 同时删掉了「验票探测」 ——
+// 上一版想在脚本里打一次 me-api 验票，但 $done({}) 之后 Loon 会回收脚本上下文，
+// 异步回调活不下来，那条通知一次都没弹出来过（用户截图里只有三条「已抓取」）。
+// 而 App 里的「检查 Cookie」本来就在做同一件事，而且做得更好，所以那段是废代码，
+// 连「正在验票，结果稍后通知」这句一起删掉，不留假承诺。
 
 const KEY = 'jd_cookie'
 const KEY_SOURCE = 'jd_cookie_source'
 const KEY_LAST_TIP = 'jd_cookie_last_tip'
-const KEY_LAST_PROBE = 'jd_cookie_last_probe'
-
-// 验票接口：和小组件用的是同一个（isLogin=1 那版），
-// 请求头照抄青龙 jd_checkCookie 那套（Accept: */* + Accept-Language: zh-cn + 完整 Referer）。
-const PROBE_URL = 'https://me-api.jd.com/user_new/info/GetJDUserInfoUnion?isLogin=1'
-const PROBE_UA =
-  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148'
-const PROBE_REFERER = 'https://home.m.jd.com/myJd/newhome.action?sceneval=2&ufc=&'
-
-// 自己发的探测请求打的是 me-api.jd.com —— 正好被本插件自己的规则拦到，
-// 不带标记就会再进来一次（递归）。带个标记头，一进来就放行。
-const PROBE_HEADER = 'X-Jd-Probe'
 
 function field(cookie, name) {
   const m = String(cookie || '').match(new RegExp('(?:^|;\\s*)' + name + '=([^;]+)'))
@@ -73,73 +64,31 @@ function ptKeyKind(cookie) {
   return '其他(' + k.slice(0, 6) + ')'
 }
 
-// 验票：结果回来就单独发一条通知。丢了也不影响主通知。
-function probeLogin(cookie) {
-  let fired = false
-  const report = (line) => {
-    if (fired) return
-    fired = true
-    try {
-      $notification.post('京东 Cookie 验票结果', '', line)
-    } catch (e) {}
-  }
-  try {
-    if (typeof setTimeout === 'function') {
-      setTimeout(() => report('⏱ 8 秒没响应，测不了（不代表票有问题）'), 8000)
-    }
-  } catch (e) {}
-  try {
-    const headers = {
-      Accept: '*/*',
-      'Accept-Language': 'zh-cn',
-      'User-Agent': PROBE_UA,
-      Referer: PROBE_REFERER,
-      Cookie: cookie,
-    }
-    headers[PROBE_HEADER] = '1'
-    $httpClient.get(
-      { url: PROBE_URL, headers: headers, timeout: 8000 },
-      function (error, response, data) {
-        if (error) return report('⚠️ 探测请求失败：' + String(error).slice(0, 40))
-        const text = String(data || '')
-        const m = text.match(/"retcode"\s*:\s*"?(-?\d+)/)
-        const rc = m ? m[1] : ''
-        const status = response && response.status ? response.status : ''
-        if (!rc) {
-          return report(
-            '⚠️ 没拿到 retcode（HTTP' + status + '）：' + text.slice(0, 60).replace(/\s+/g, ' '),
-          )
-        }
-        try {
-          $persistentStore.write(new Date().toISOString() + ' ' + rc, KEY_LAST_PROBE)
-        } catch (e) {}
-        if (rc === '0') return report('✅ retcode=0：这串票现在能登录，问题在「送礼」不在「票」')
-        if (rc === '1001') return report('❌ retcode=1001：服务器明确不认这串票，请去京东 App 退出重新登录')
-        report('⚠️ retcode=' + rc + '：' + text.slice(0, 60).replace(/\s+/g, ' '))
-      },
-    )
-  } catch (e) {
-    report('⚠️ 探测没发出去：' + String(e).slice(0, 40))
-  }
-}
+// 设备指纹类字段：me-api 判定「是不是同一个客户端」时会看这些。
+// 抓到的串里没有它们，往往就是「票看着是新的、服务器却不认」的原因。
+const DEVICE_FIELDS = ['__jda', '__jdv', 'shshshfpb', 'whwswswws', 'shshshfp', '__jdb']
 
 if (typeof $request !== 'undefined' && $request.headers) {
   const hdrs = $request.headers
   const cookie = hdrs.Cookie || hdrs.cookie
   const url = $request.url || ''
 
-  // 自己发的验票请求：原样放行，不重复处理
-  if (hdrs[PROBE_HEADER] || hdrs[PROBE_HEADER.toLowerCase()]) {
-    $done({})
-  } else if (cookie && cookie.length > 20 && hasLogin(cookie)) {
+  if (cookie && cookie.length > 20 && hasLogin(cookie)) {
     const old = $persistentStore.read(KEY) || ''
     const newPk = field(cookie, 'pt_key')
     const oldPk = field(old, 'pt_key')
     const newRank = sourceRank(url)
     const oldRank = old ? sourceRank($persistentStore.read(KEY_SOURCE) || '') : 0
 
-    // 新鲜 pt_key 优先；同票则来源更「登录态」的覆盖
-    const shouldSave = !old || (newPk && newPk !== oldPk) || newRank > oldRank
+    // 什么时候覆盖（按优先级）：
+    //   1. 没存过
+    //   2. pt_key 变了 —— 重新登录/换了新票，最新的一定是对的
+    //   3. 来源更可信 —— 从商品页/查价接口升级到 App 业务接口
+    //   4. 同票但明显更完整 —— 这是本轮补的，专门治「同一个 pt_key 永远写不进去」
+    const pkChanged = !!(newPk && newPk !== oldPk)
+    const rankBetter = newRank > oldRank
+    const moreComplete = newRank >= oldRank && cookie.length > old.length + 20
+    const shouldSave = !old || pkChanged || rankBetter || moreComplete
     let wrote = false
     if (shouldSave && old !== cookie) {
       $persistentStore.write(cookie, KEY)
@@ -160,7 +109,7 @@ if (typeof $request !== 'undefined' && $request.headers) {
       } catch (e) {}
     }
 
-    // ---------- 主通知：同步发，绝不等网络 ----------
+    // ---------- 通知：同步发，绝不等网络 ----------
     // 20 秒节流，避免京东 App 一个页面打几十个请求刷屏。
     const now = Date.now()
     const last = parseInt($persistentStore.read(KEY_LAST_TIP) || '0', 10)
@@ -173,23 +122,25 @@ if (typeof $request !== 'undefined' && $request.headers) {
       const fields = ['pt_key', 'pt_pin', 'pin', 'thor', 'wskey']
         .filter((f) => field(cookie, f))
         .join(', ')
+      const dev = DEVICE_FIELDS.filter((f) => field(cookie, f))
       const status = !old
         ? '首次抓取，已写入'
         : !wrote
-          ? '已有更新的一票，本次未覆盖'
-          : '已写入（新票/更可信来源）'
+          ? '存着的那串更完整，本次未覆盖'
+          : pkChanged
+            ? '已写入（换了新票）'
+            : rankBetter
+              ? '已写入（来源更可信）'
+              : '已写入（同票但本次更完整）'
       const body =
         '来源：' + sourceName(url) + '\n' +
         '账号：' + (pin || '未知') + '\n' +
         'pt_key：' + ptKeyKind(cookie) + '，' + (newPk ? newPk.length : 0) + ' 字符\n' +
         '字段：' + fields + '\n' +
-        '状态：' + status + '\n' +
-        '（正在验票，结果稍后单独通知）'
+        '长度：本次 ' + cookie.length + ' / 已存 ' + (old ? old.length : 0) + ' 字符\n' +
+        '设备字段：' + (dev.length ? dev.join(', ') : '没有（⚠️ 缺 __jda 这类，服务器可能不认）') + '\n' +
+        '状态：' + status
       $notification.post('京东 Cookie 已抓取', '', body)
-
-      // ---------- 验票通知：第二条，异步，丢了也不影响上面那条 ----------
-      // 验「实际存下来的那串」：写了就用新的，没写说明旧的更好，验旧的。
-      probeLogin(wrote || !old ? cookie : old)
     }
   }
 }
