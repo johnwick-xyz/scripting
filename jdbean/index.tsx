@@ -309,6 +309,8 @@ function App() {
   async function checkCookies() {
     setDiag('检查中…')
     const rows: string[] = []
+    // 登录态鉴别结果（1=票活 / 0=票死 / 其它=测不了），最后用来生成顶部结论
+    let islogin = ''
     // 先抄 App 真实 UA：有它才有「App真头」这一套请求头可试。
     await loadAppProfile(1500)
     rows.push(
@@ -405,7 +407,8 @@ function App() {
       rows.push('请求头自检：' + (await echoHeader(probeCk)))
       // 跟 me-api 无关的登录态判据：票到底是活的还是死的。
       // 这行是「该换接口」和「该重新登录」的分水岭，比在 me-api 上反复换头有用得多。
-      rows.push('登录态鉴别：' + (await probeIsLogin(probeCk)))
+      islogin = await probeIsLogin(probeCk)
+      rows.push('登录态鉴别：' + islogin)
     }
 
     // 截图 4 里最关键的一条线索：App 顶部还显示着「你就是韭菜吖 6609 京豆」，
@@ -451,6 +454,14 @@ function App() {
         rows.push('小组件：还没有运行记录（到更新点或打开 App 后会写一条）')
       }
     } catch (e) {}
+    // 自检内容很长（二十多行），用户不该为了看一行结论一路滚到底。
+    // 把最关键的判断提到最上面，下面再是证据。
+    const verdict = /^1/.test(islogin)
+      ? '✅ 票是活的 → 问题在 me-api 这个接口（风控/签名），该换取数接口，别再动 Cookie'
+      : /^0/.test(islogin)
+        ? '❌ 票已失效 → 到京东 App 退出登录重新登录，然后重抓一次即可'
+        : '⚠️ 鉴别接口没通，暂时判断不了；先看上面前两行的具体报错'
+    rows.unshift('【结论】' + verdict)
     setDiag(rows.join('\n'))
   }
 
@@ -476,6 +487,17 @@ function App() {
           }
           setCookie(clean)
           cookieOrigin = 'preference.json'
+          // 2026-12-10：小组件一直报「本地读到 Cookie 0 字符」，根因就在这儿。
+          // 共享域里从来没有 jd_cookie —— App 只是把值放进了内存和 preference.json，
+          // 只有用户手动点「保存」时才会写共享域。于是小组件（另一个进程）读本地永远 0 字符，
+          // 只能绕道去问 BoxJs，多花 1.5 秒、还可能问不到。
+          // 从 preference.json 读到就顺手补写进共享域，一次修好。
+          try {
+            const shared: any = Storage.get('jd_cookie', { shared: true })
+            if (!(typeof shared === 'string' && shared.trim())) {
+              Storage.set('jd_cookie', clean, { shared: true })
+            }
+          } catch (e) {}
         }
         if (pref.slots) setSlotsText(String(pref.slots))
       } catch (e) {
